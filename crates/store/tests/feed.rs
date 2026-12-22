@@ -6,7 +6,7 @@
 //! test the mock.
 
 use nodus_store::accounts;
-use nodus_store::feed::{self, NewItem};
+use nodus_store::feed::{self, NewItem, SnapshotKind};
 use nodus_store::models::NewAccount;
 use nodus_store::users;
 use sqlx::PgPool;
@@ -283,13 +283,22 @@ async fn a_snapshot_has_a_reuse_window_and_a_lifetime(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(reused.map(|(id, _)| id), Some(feed_id));
-    let age = feed::snapshot_age(&pool, user.id, feed_id)
+    let age = feed::snapshot_age(&pool, user.id, feed_id, SnapshotKind::Account)
         .await
         .unwrap()
         .expect("a snapshot that exists has an age");
     assert!(
         age < 60.0,
         "a fresh snapshot is seconds old, not hours: {age}"
+    );
+    // The kind is part of the snapshot's identity: the same feed id read as a post
+    // snapshot is not this feed, so a cursor from one kind can never continue another.
+    assert!(
+        feed::snapshot_age(&pool, user.id, feed_id, SnapshotKind::Post)
+            .await
+            .unwrap()
+            .is_none(),
+        "an account snapshot has no age when asked for as a post snapshot"
     );
 
     // Backdate it: still readable by cursor, but not reusable, and past its lifetime.
@@ -308,7 +317,7 @@ async fn a_snapshot_has_a_reuse_window_and_a_lifetime(pool: PgPool) {
             .is_none(),
         "a thirty-hour-old snapshot is outside the reuse window"
     );
-    let age = feed::snapshot_age(&pool, user.id, feed_id)
+    let age = feed::snapshot_age(&pool, user.id, feed_id, SnapshotKind::Account)
         .await
         .unwrap()
         .expect("the rows are still there");
@@ -320,7 +329,7 @@ async fn a_snapshot_has_a_reuse_window_and_a_lifetime(pool: PgPool) {
     // A feed id nobody minted has no age at all -- which the route must not confuse
     // with "expired": both restart the client, but only one can be explained.
     assert!(
-        feed::snapshot_age(&pool, user.id, Uuid::now_v7())
+        feed::snapshot_age(&pool, user.id, Uuid::now_v7(), SnapshotKind::Account)
             .await
             .unwrap()
             .is_none()

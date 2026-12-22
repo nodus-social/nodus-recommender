@@ -71,7 +71,7 @@ pub async fn accounts(
         let (feed_id, after) = cursor::decode(cursor).ok_or_else(|| {
             ApiError::bad_request("invalid_cursor", "cursor was not issued by this service")
         })?;
-        ensure_continuable(&state, user.id, feed_id).await?;
+        ensure_continuable(&state, user.id, feed_id, feed::SnapshotKind::Account).await?;
         let rows = feed::page(&state.pool, user.id, feed_id, after, limit + 1).await?;
         let (page, more) = split(rows, limit);
         let items = page.into_iter().map(snapshot_item).collect::<Vec<_>>();
@@ -165,12 +165,16 @@ const SNAPSHOT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// produce another item", and the client's recovery (start a new feed) is the same in
 /// both the expired and the never-existed case — so both answer the same code with
 /// different sentences.
+///
+/// `kind` names which feed the cursor belongs to, so a post feed id is refused by
+/// the account feed (and vice versa) instead of being read as an empty snapshot.
 pub(super) async fn ensure_continuable(
     state: &AppState,
     user_id: Uuid,
     feed_id: Uuid,
+    kind: feed::SnapshotKind,
 ) -> Result<(), ApiError> {
-    let age = feed::snapshot_age(&state.pool, user_id, feed_id).await?;
+    let age = feed::snapshot_age(&state.pool, user_id, feed_id, kind).await?;
     let limit = SNAPSHOT_TTL.as_secs_f64();
     match age {
         Some(seconds) if seconds <= limit => Ok(()),

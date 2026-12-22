@@ -39,6 +39,30 @@ pub struct NewItem {
     pub reason: serde_json::Value,
 }
 
+/// Which kind of item a snapshot holds.
+///
+/// `recommendation_item` stores both account and post rows, so every query that
+/// reads a snapshot names the kind it expects. A post item has no `account_id`,
+/// and treating its snapshot as an account snapshot would join against NULL and
+/// answer with an empty feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotKind {
+    /// An account recommendation (`account_id` set, `status_id` null).
+    Account,
+    /// A post recommendation (`status_id` set, `account_id` null).
+    Post,
+}
+
+impl SnapshotKind {
+    /// The value stored in `recommendation_item.kind`.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Post => "post",
+        }
+    }
+}
+
 /// Persists a snapshot and returns `(item_id, account_id)` in insertion order.
 ///
 /// One statement for the whole page: the feed's write path must not turn into N round
@@ -108,7 +132,7 @@ pub struct SnapshotItem {
     pub instance_host: String,
 }
 
-/// Reads the next page of a snapshot, oldest item id last served as the cursor.
+/// Reads the next page of an account snapshot, oldest item id last served as the cursor.
 ///
 /// Keyset by `id` rather than by score: scores can be re-ranked between pages, and a
 /// reader scrolling through a list expects it not to reshuffle underneath them.
@@ -129,19 +153,20 @@ pub async fn page(
              a.bot, a.last_status_at, a.instance_host::text AS instance_host \
          FROM recommendation_item ri \
          JOIN account a ON a.id = ri.account_id \
-         WHERE ri.user_id = $1 AND ri.feed_id = $2 AND ri.id > $3 \
+         WHERE ri.user_id = $1 AND ri.feed_id = $2 AND ri.kind = $3 AND ri.id > $4 \
          ORDER BY ri.id \
-         LIMIT $4",
+         LIMIT $5",
     )
     .bind(user_id)
     .bind(feed_id)
+    .bind(SnapshotKind::Account.as_str())
     .bind(after_item_id)
     .bind(limit)
     .fetch_all(pool)
     .await
 }
 
-/// How old the newest snapshot for this user is, when one is still live.
+/// How old the newest account snapshot for this user is, when one is still live.
 ///
 /// One row, newest first: the feed is served from a snapshot, and the only question
 /// the route asks here is "is there something to reuse". A snapshot's age is taken
@@ -161,12 +186,14 @@ pub async fn live_snapshot(
     sqlx::query_as::<_, (Uuid, f64)>(
         "SELECT feed_id, EXTRACT(EPOCH FROM (now() - max(served_at)))::float8 AS age_seconds \
          FROM recommendation_item \
-         WHERE user_id = $1 AND feed_id IS NOT NULL AND served_at > now() - $2 \
+         WHERE user_id = $1 AND kind = $2 AND feed_id IS NOT NULL \
+             AND served_at > now() - $3 \
          GROUP BY feed_id \
          ORDER BY max(served_at) DESC \
          LIMIT 1",
     )
     .bind(user_id)
+    .bind(SnapshotKind::Account.as_str())
     .bind(max_age)
     .fetch_optional(pool)
     .await
@@ -180,6 +207,10 @@ pub async fn live_snapshot(
 /// tail of a ranking the model has since replaced. `None` means the snapshot does
 /// not exist at all, which is a different answer: the client's cursor is bogus.
 ///
+/// `kind` names which snapshot the cursor belongs to: a post item has no
+/// `account_id`, so a cursor minted for one feed kind must never be read as the
+/// other.
+///
 /// # Errors
 ///
 /// Propagates [`sqlx::Error`].
@@ -187,16 +218,18 @@ pub async fn snapshot_age(
     pool: &PgPool,
     user_id: Uuid,
     feed_id: Uuid,
+    kind: SnapshotKind,
 ) -> Result<Option<f64>, sqlx::Error> {
     // `max(served_at)` over zero rows is NULL, and aggregating always yields exactly
     // one row, so the `None` case arrives as a NULL value rather than as a missing row.
     sqlx::query_scalar::<_, Option<f64>>(
         "SELECT (EXTRACT(EPOCH FROM (now() - max(served_at))))::float8 \
          FROM recommendation_item \
-         WHERE user_id = $1 AND feed_id = $2",
+         WHERE user_id = $1 AND feed_id = $2 AND kind = $3",
     )
     .bind(user_id)
     .bind(feed_id)
+    .bind(kind.as_str())
     .fetch_one(pool)
     .await
 }
