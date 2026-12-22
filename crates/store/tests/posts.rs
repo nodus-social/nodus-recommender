@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 const HOME: &str = "home.test";
 const REMOTE: &str = "remote.test";
+const ORIGIN: &str = "origin.test";
 
 /// Inserts (or finds) a local account row and returns its id.
 async fn account(pool: &PgPool, host: &str, remote_id: i64, acct: &str) -> i64 {
@@ -505,4 +506,134 @@ async fn personal_candidates_decodes_shared_and_acted_authors(pool: PgPool) {
     assert!(shared_row.sensitive);
     assert_eq!(shared_row.spoiler_text, "cw");
     assert_eq!(shared_row.emojis, serde_json::json!([]));
+}
+
+/// An origin-fetched status lives on the author's host while the account row keeps
+/// the observing instance's host and shadow id. Every candidate query and the
+/// snapshot read must report the status host with the author's origin id, never the
+/// observing pair, or the client routes to the wrong server.
+#[sqlx::test(migrations = "./migrations")]
+async fn origin_fetched_posts_report_status_host_and_origin_id(pool: PgPool) {
+    let (user_id, me) = seed_me(&pool).await;
+    users::ensure_instance(&pool, ORIGIN)
+        .await
+        .expect("origin instance");
+    let alice = candidate_author(&pool, user_id, 10, "alice@origin.test", 0.8, false).await;
+    let peer_one = account(&pool, REMOTE, 11, "peer1").await;
+    let peer_two = account(&pool, REMOTE, 12, "peer2").await;
+    sqlx::query(
+        "UPDATE account SET remote_id = 'shadow-10', origin_id = 'origin-10' WHERE id = $1",
+    )
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .expect("enrich the observing account row");
+
+    let status_id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO status (instance_host, remote_id, account_id, content, visibility, \
+             favourites_count, reblogs_count, created_at) \
+         VALUES ($1, 'origin-status-1', $2, 'origin fetched', 'public', 5, 2, \
+             now() - interval '1 hour') RETURNING id",
+    )
+    .bind(ORIGIN)
+    .bind(alice)
+    .fetch_one(&pool)
+    .await
+    .expect("insert an origin-fetched status");
+
+    // `exploration_candidates` and `personal_candidates` reach alice through the
+    // two peers the reader follows.
+    accounts::replace_follows(&pool, me, &[peer_one, peer_two], "server_sync")
+        .await
+        .expect("me follows the peers");
+    accounts::replace_follows(&pool, peer_one, &[alice], "expansion")
+        .await
+        .expect("peer_one follows alice");
+    accounts::replace_follows(&pool, peer_two, &[alice], "expansion")
+        .await
+        .expect("peer_two follows alice");
+
+    let check = |label: &str, rows: &[posts::PostCandidate]| {
+        assert_eq!(rows.len(), 1, "{label}: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.status_id, status_id, "{label}");
+        assert_eq!(row.status_remote_id, "origin-status-1", "{label}");
+        assert_eq!(row.instance_host, ORIGIN, "{label}");
+        assert_eq!(row.account_instance_host, REMOTE, "{label}");
+        assert_eq!(row.account_remote_id, "origin-10", "{label}");
+    };
+
+    check(
+        "candidates",
+        &posts::candidates(&pool, user_id, 10)
+            .await
+            .expect("read candidates"),
+    );
+    check(
+        "fallback",
+        &posts::fallback_candidates(&pool, user_id, 10)
+            .await
+            .expect("read fallback candidates"),
+    );
+    check(
+        "fresh affinity",
+        &posts::fresh_affinity_candidates(&pool, user_id, 10)
+            .await
+            .expect("read fresh affinity candidates"),
+    );
+    check(
+        "recent",
+        &posts::recent_candidates(&pool, user_id, 10)
+            .await
+            .expect("read recent candidates"),
+    );
+    check(
+        "exploration",
+        &posts::exploration_candidates(&pool, user_id, 10)
+            .await
+            .expect("read exploration candidates"),
+    );
+    check(
+        "trending",
+        &posts::trending_candidates(&pool, user_id, 10)
+            .await
+            .expect("read trending candidates"),
+    );
+    check(
+        "personal",
+        &posts::personal_candidates(&pool, user_id, 10)
+            .await
+            .expect("read personal candidates"),
+    );
+
+    let feed_id = Uuid::now_v7();
+    posts::persist(&pool, user_id, feed_id, 0, &[item(status_id, 0.7)])
+        .await
+        .expect("persist the origin-fetched post");
+    let snapshot = posts::page(&pool, user_id, feed_id, 0, 10)
+        .await
+        .expect("read the snapshot page");
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].status_id, status_id);
+    assert_eq!(snapshot[0].status_remote_id, "origin-status-1");
+    assert_eq!(snapshot[0].instance_host, ORIGIN);
+    assert_eq!(snapshot[0].account_instance_host, REMOTE);
+    assert_eq!(snapshot[0].account_remote_id, "origin-10");
+
+    // An origin-fetched author whose origin id has not been learned yet must decode
+    // as an empty id rather than the observing instance's shadow id.
+    sqlx::query("UPDATE account SET origin_id = NULL WHERE id = $1")
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .expect("clear the learned origin id");
+    let unknown_origin = posts::fallback_candidates(&pool, user_id, 10)
+        .await
+        .expect("read fallback candidates without an origin id");
+    assert_eq!(unknown_origin[0].instance_host, ORIGIN);
+    assert_eq!(unknown_origin[0].account_remote_id, "");
+    let snapshot = posts::page(&pool, user_id, feed_id, 0, 10)
+        .await
+        .expect("read the snapshot page without an origin id");
+    assert_eq!(snapshot[0].account_remote_id, "");
 }

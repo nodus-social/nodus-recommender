@@ -75,12 +75,15 @@ pub async fn candidates(
             s.replies_count,
             s.created_at                                           AS published_at,
             s.in_reply_to_id IS NOT NULL                           AS is_reply,
-            a.remote_id                                            AS account_remote_id,
+            CASE WHEN s.instance_host = a.instance_host
+                 THEN a.remote_id
+                 ELSE coalesce(a.origin_id, '')
+            END                                                    AS account_remote_id,
             a.acct::text                                           AS account_acct,
             a.display_name                                         AS account_display_name,
             a.avatar_url                                           AS account_avatar_url,
             a.followers_count                                      AS account_followers_count,
-            a.instance_host::text                                  AS instance_host,
+            s.instance_host::text                                  AS instance_host,
             a.instance_host::text                                  AS account_instance_host,
             s.url,
             coalesce(s.media, '[]'::jsonb)                          AS media,
@@ -155,12 +158,15 @@ pub async fn fallback_candidates(
             s.replies_count,
             s.created_at                                           AS published_at,
             s.in_reply_to_id IS NOT NULL                           AS is_reply,
-            a.remote_id                                            AS account_remote_id,
+            CASE WHEN s.instance_host = a.instance_host
+                 THEN a.remote_id
+                 ELSE coalesce(a.origin_id, '')
+            END                                                    AS account_remote_id,
             a.acct::text                                           AS account_acct,
             a.display_name                                         AS account_display_name,
             a.avatar_url                                           AS account_avatar_url,
             a.followers_count                                      AS account_followers_count,
-            a.instance_host::text                                  AS instance_host,
+            s.instance_host::text                                  AS instance_host,
             a.instance_host::text                                  AS account_instance_host,
             s.url,
             coalesce(s.media, '[]'::jsonb)                          AS media,
@@ -293,7 +299,10 @@ pub async fn page(
             ri.reason                                              AS reason,
             ri.status_id                                           AS status_id,
             s.remote_id               AS status_remote_id,
-            a.remote_id               AS account_remote_id,
+            CASE WHEN s.instance_host = a.instance_host
+                 THEN a.remote_id
+                 ELSE coalesce(a.origin_id, '')
+            END                       AS account_remote_id,
             a.acct::text                                           AS account_acct,
             a.display_name                                         AS account_display_name,
             a.avatar_url                                           AS account_avatar_url,
@@ -302,7 +311,7 @@ pub async fn page(
             s.favourites_count,
             s.reblogs_count,
             s.replies_count,
-            a.instance_host::text                                  AS instance_host,
+            s.instance_host::text                                  AS instance_host,
             a.instance_host::text                                  AS account_instance_host,
             s.url,
             coalesce(s.media, '[]'::jsonb)                          AS media,
@@ -358,10 +367,13 @@ pub async fn fresh_affinity_candidates(
             s.favourites_count, s.reblogs_count, s.replies_count,
             s.created_at AS published_at,
             s.in_reply_to_id IS NOT NULL AS is_reply,
-            a.remote_id AS account_remote_id,
+            CASE WHEN s.instance_host = a.instance_host
+                 THEN a.remote_id
+                 ELSE coalesce(a.origin_id, '')
+            END AS account_remote_id,
             a.acct::text AS account_acct, a.display_name AS account_display_name,
             a.avatar_url AS account_avatar_url, a.followers_count AS account_followers_count,
-            a.instance_host::text AS instance_host,
+            s.instance_host::text AS instance_host,
             a.instance_host::text AS account_instance_host,
             s.url,
             coalesce(s.media, '[]'::jsonb) AS media, s.sensitive,
@@ -428,10 +440,13 @@ pub async fn recent_candidates(
             s.favourites_count, s.reblogs_count, s.replies_count,
             s.created_at AS published_at,
             s.in_reply_to_id IS NOT NULL AS is_reply,
-            a.remote_id AS account_remote_id,
+            CASE WHEN s.instance_host = a.instance_host
+                 THEN a.remote_id
+                 ELSE coalesce(a.origin_id, '')
+            END AS account_remote_id,
             a.acct::text AS account_acct, a.display_name AS account_display_name,
             a.avatar_url AS account_avatar_url, a.followers_count AS account_followers_count,
-            a.instance_host::text AS instance_host,
+            s.instance_host::text AS instance_host,
             a.instance_host::text AS account_instance_host,
             s.url,
             coalesce(s.media, '[]'::jsonb) AS media, s.sensitive,
@@ -528,10 +543,13 @@ pub async fn exploration_candidates(
             s.favourites_count, s.reblogs_count, s.replies_count,
             s.created_at AS published_at,
             s.in_reply_to_id IS NOT NULL AS is_reply,
-            a.remote_id AS account_remote_id,
+            CASE WHEN s.instance_host = a.instance_host
+                 THEN a.remote_id
+                 ELSE coalesce(a.origin_id, '')
+            END AS account_remote_id,
             a.acct::text AS account_acct, a.display_name AS account_display_name,
             a.avatar_url AS account_avatar_url, a.followers_count AS account_followers_count,
-            a.instance_host::text AS instance_host,
+            s.instance_host::text AS instance_host,
             a.instance_host::text AS account_instance_host,
             s.url,
             coalesce(s.media, '[]'::jsonb) AS media, s.sensitive,
@@ -603,10 +621,13 @@ pub async fn trending_candidates(
             s.favourites_count, s.reblogs_count, s.replies_count,
             s.created_at AS published_at,
             s.in_reply_to_id IS NOT NULL AS is_reply,
-            a.remote_id AS account_remote_id,
+            CASE WHEN s.instance_host = a.instance_host
+                 THEN a.remote_id
+                 ELSE coalesce(a.origin_id, '')
+            END AS account_remote_id,
             a.acct::text AS account_acct, a.display_name AS account_display_name,
             a.avatar_url AS account_avatar_url, a.followers_count AS account_followers_count,
-            a.instance_host::text AS instance_host,
+            s.instance_host::text AS instance_host,
             a.instance_host::text AS account_instance_host,
             s.url,
             coalesce(s.media, '[]'::jsonb) AS media, s.sensitive,
@@ -719,12 +740,15 @@ pub async fn personal_candidates(
                    s.replies_count,
                    s.created_at                                           AS published_at,
                    s.in_reply_to_id IS NOT NULL                           AS is_reply,
-                   a.remote_id                                            AS account_remote_id,
+                   CASE WHEN s.instance_host = a.instance_host
+                        THEN a.remote_id
+                        ELSE coalesce(a.origin_id, '')
+                   END                                                     AS account_remote_id,
                    a.acct::text                                           AS account_acct,
                    a.display_name                                         AS account_display_name,
                    a.avatar_url                                           AS account_avatar_url,
                    a.followers_count                                      AS account_followers_count,
-                   a.instance_host::text                                  AS instance_host,
+                   s.instance_host::text                                  AS instance_host,
                    a.instance_host::text                                  AS account_instance_host,
                    s.url,
                    coalesce(s.media, '[]'::jsonb)                         AS media,
