@@ -390,6 +390,78 @@ async fn accounts_enforces_instance_diversity_cap(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../store/migrations")]
+async fn a_live_post_snapshot_does_not_poison_the_account_feed(pool: PgPool) {
+    let (state, headers, user) =
+        authenticated_state_and_headers(pool.clone(), "home.test", "me").await;
+    users::ensure_instance(&pool, "remote.test").await.unwrap();
+
+    accounts::upsert_many(
+        &pool,
+        &[
+            new_account("home.test", 1, "me"),
+            new_account("remote.test", 10, "alice@remote.test"),
+        ],
+    )
+    .await
+    .unwrap();
+    let alice = accounts::find_id(&pool, "remote.test", "10")
+        .await
+        .unwrap()
+        .unwrap();
+    insert_affinity(&pool, user.id, alice, 0.9).await;
+
+    // A post snapshot written just now: fresh enough to be reused, but every row
+    // points at a status rather than an account.
+    let status_id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO status (instance_host, remote_id, account_id, content, visibility, created_at) \
+         VALUES ('remote.test', '100', $1, 'hello', 'public', now()) RETURNING id",
+    )
+    .bind(alice)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let post_feed_id = uuid::Uuid::now_v7();
+    nodus_store::feed::posts::persist(
+        &pool,
+        user.id,
+        post_feed_id,
+        0,
+        &[nodus_store::feed::posts::NewPostItem {
+            status_id,
+            score: 0.9,
+            reason: serde_json::json!({"code": "author_you_should_follow"}),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let response = accounts(
+        State(state),
+        headers,
+        Query(FeedParams {
+            limit: Some(10),
+            cursor: None,
+            refresh: None,
+        }),
+    )
+    .await
+    .expect("accounts succeeds")
+    .0;
+
+    assert_eq!(
+        response.items.len(),
+        1,
+        "the live post snapshot must not answer the account feed with an empty page"
+    );
+    assert_eq!(response.items[0].account.acct, "alice@remote.test");
+    assert_ne!(
+        response.feed_id,
+        post_feed_id.to_string(),
+        "the account feed must mint its own snapshot"
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
 async fn accounts_and_refresh_return_active_model_version(pool: PgPool) {
     let (state, headers, user) =
         authenticated_state_and_headers(pool.clone(), "home.test", "me").await;
