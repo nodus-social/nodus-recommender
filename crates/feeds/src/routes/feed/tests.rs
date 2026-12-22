@@ -673,3 +673,75 @@ async fn accounts_walks_the_persisted_snapshot_across_pages(pool: PgPool) {
         "the pages together hold the full candidate set"
     );
 }
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn accounts_first_page_carries_an_explore_slot_below_the_head(pool: PgPool) {
+    use nodus_core::explore::{EXPLORE_FIRST_RANK, EXPLORE_LAST_RANK, slots};
+
+    const CANDIDATES: i64 = 60;
+
+    let (state, headers, user) =
+        authenticated_state_and_headers(pool.clone(), "home.test", "me").await;
+
+    let mut new_accounts = Vec::new();
+    for i in 0..CANDIDATES {
+        let host = format!("remote{i:02}.test");
+        users::ensure_instance(&pool, &host).await.unwrap();
+        new_accounts.push(new_account(&host, i + 1, &format!("u{i:02}@{host}")));
+    }
+    accounts::upsert_many(&pool, &new_accounts).await.unwrap();
+
+    let mut ranked_accts = Vec::new();
+    for i in 0..CANDIDATES {
+        let host = format!("remote{i:02}.test");
+        let id = accounts::find_id(&pool, &host, &(i + 1).to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        #[expect(clippy::cast_precision_loss, reason = "small test index")]
+        let affinity = 0.9 - (i as f32) * 0.005;
+        insert_affinity(&pool, user.id, id, affinity).await;
+        ranked_accts.push(format!("u{i:02}@{host}"));
+    }
+
+    let page = accounts(
+        State(state),
+        headers,
+        Query(FeedParams {
+            limit: Some(20),
+            cursor: None,
+            refresh: Some(true),
+        }),
+    )
+    .await
+    .expect("first page succeeds")
+    .0;
+
+    let head = 20 - slots(20);
+    assert_eq!(page.items.len(), 20);
+    let accts: Vec<String> = page
+        .items
+        .iter()
+        .map(|item| item.account.acct.clone())
+        .collect();
+    assert_eq!(
+        &accts[..head],
+        &ranked_accts[..head],
+        "the head must remain the top-ranked accounts"
+    );
+    let explore_ranks: Vec<usize> = accts[head..]
+        .iter()
+        .map(|acct| {
+            ranked_accts
+                .iter()
+                .position(|ranked| ranked == acct)
+                .expect("served account came from the candidate pool")
+        })
+        .collect();
+    assert!(
+        explore_ranks
+            .iter()
+            .any(|&rank| (EXPLORE_FIRST_RANK..EXPLORE_LAST_RANK).contains(&rank)),
+        "page 1 must carry an explore slot from below the head, got ranks {explore_ranks:?}"
+    );
+}
