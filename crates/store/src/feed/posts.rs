@@ -111,9 +111,14 @@ pub async fn candidates(
               SELECT 1
               FROM interaction_event e
               JOIN recommendation_item ri ON ri.id = e.item_id
+              LEFT JOIN status rs ON rs.id = ri.status_id
               WHERE e.user_id = $1
-                AND ri.account_id = a.id
                 AND e.kind IN ('dismiss', 'not_interested')
+                AND (
+                    ri.account_id = a.id
+                    OR ri.status_id = s.id
+                    OR COALESCE(ri.account_id, rs.account_id) = a.id
+                )
           )
         ORDER BY af.affinity DESC, s.created_at DESC
         LIMIT $2
@@ -188,9 +193,14 @@ pub async fn fallback_candidates(
               SELECT 1
               FROM interaction_event e
               JOIN recommendation_item ri ON ri.id = e.item_id
+              LEFT JOIN status rs ON rs.id = ri.status_id
               WHERE e.user_id = $1
-                AND ri.account_id = a.id
                 AND e.kind IN ('dismiss', 'not_interested')
+                AND (
+                    ri.account_id = a.id
+                    OR ri.status_id = s.id
+                    OR COALESCE(ri.account_id, rs.account_id) = a.id
+                )
           )
         ORDER BY a.followers_count DESC, s.created_at DESC
         LIMIT $2
@@ -396,10 +406,17 @@ pub async fn fresh_affinity_candidates(
               WHERE fe.follower_id = me.account_id AND fe.followee_id = a.id
           )
           AND NOT EXISTS (
-              SELECT 1 FROM interaction_event e
+              SELECT 1
+              FROM interaction_event e
               JOIN recommendation_item ri ON ri.id = e.item_id
-              WHERE e.user_id = $1 AND ri.account_id = a.id
+              LEFT JOIN status rs ON rs.id = ri.status_id
+              WHERE e.user_id = $1
                 AND e.kind IN ('dismiss', 'not_interested')
+                AND (
+                    ri.account_id = a.id
+                    OR ri.status_id = s.id
+                    OR COALESCE(ri.account_id, rs.account_id) = a.id
+                )
           )
         ORDER BY s.created_at DESC, af.affinity DESC
         LIMIT $2
@@ -468,10 +485,17 @@ pub async fn recent_candidates(
               WHERE fe.follower_id = me.account_id AND fe.followee_id = a.id
           )
           AND NOT EXISTS (
-              SELECT 1 FROM interaction_event e
+              SELECT 1
+              FROM interaction_event e
               JOIN recommendation_item ri ON ri.id = e.item_id
-              WHERE e.user_id = $1 AND ri.account_id = a.id
+              LEFT JOIN status rs ON rs.id = ri.status_id
+              WHERE e.user_id = $1
                 AND e.kind IN ('dismiss', 'not_interested')
+                AND (
+                    ri.account_id = a.id
+                    OR ri.status_id = s.id
+                    OR COALESCE(ri.account_id, rs.account_id) = a.id
+                )
           )
         ORDER BY s.created_at DESC
         LIMIT $2
@@ -489,6 +513,10 @@ pub async fn recent_candidates(
 /// already agreed on; a friend of a friend is where a new interest comes from. The
 /// graph is walked from the accounts the user follows, and the first (shortest) path
 /// decides the weight: a two-hop account is a stronger guess than a four-hop one.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the recursive walk and its filters read better as one query"
+)]
 pub async fn exploration_candidates(
     pool: &PgPool,
     user_id: Uuid,
@@ -577,10 +605,17 @@ pub async fn exploration_candidates(
               WHERE fe.follower_id = me.account_id AND fe.followee_id = a.id
           )
           AND NOT EXISTS (
-              SELECT 1 FROM interaction_event e
+              SELECT 1
+              FROM interaction_event e
               JOIN recommendation_item ri ON ri.id = e.item_id
-              WHERE e.user_id = $1 AND ri.account_id = a.id
+              LEFT JOIN status rs ON rs.id = ri.status_id
+              WHERE e.user_id = $1
                 AND e.kind IN ('dismiss', 'not_interested')
+                AND (
+                    ri.account_id = a.id
+                    OR ri.status_id = s.id
+                    OR COALESCE(ri.account_id, rs.account_id) = a.id
+                )
           )
         ORDER BY hop.depth, a.followers_count DESC, s.created_at DESC
         LIMIT $2
@@ -650,10 +685,17 @@ pub async fn trending_candidates(
               WHERE fe.follower_id = me.account_id AND fe.followee_id = a.id
           )
           AND NOT EXISTS (
-              SELECT 1 FROM interaction_event e
+              SELECT 1
+              FROM interaction_event e
               JOIN recommendation_item ri ON ri.id = e.item_id
-              WHERE e.user_id = $1 AND ri.account_id = a.id
+              LEFT JOIN status rs ON rs.id = ri.status_id
+              WHERE e.user_id = $1
                 AND e.kind IN ('dismiss', 'not_interested')
+                AND (
+                    ri.account_id = a.id
+                    OR ri.status_id = s.id
+                    OR COALESCE(ri.account_id, rs.account_id) = a.id
+                )
           )
         ORDER BY
             (s.favourites_count + 2 * s.reblogs_count)::double precision
@@ -769,13 +811,23 @@ pub async fn personal_candidates(
               AND a.moved_to_account_id IS NULL
               AND a.discoverable IS DISTINCT FROM false
               AND NOT EXISTS (
-                  SELECT 1 FROM interaction_event AS event
+                  SELECT 1
+                  FROM interaction_event AS event
+                  JOIN recommendation_item AS item ON item.id = event.item_id
+                  LEFT JOIN status AS rs ON rs.id = item.status_id
                   WHERE event.user_id = $1
-                    AND event.item_id IN (
-                        SELECT id FROM recommendation_item
-                        WHERE status_id = s.id AND user_id = $1
-                    )
                     AND event.kind IN ('dismiss', 'not_interested')
+                    AND (
+                        item.account_id = a.id
+                        OR item.status_id = s.id
+                        OR COALESCE(item.account_id, rs.account_id) = a.id
+                    )
+              )
+              AND a.id IS DISTINCT FROM (SELECT account_id FROM me)
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM followed
+                  WHERE followed.account_id = a.id
               )
         )
         SELECT status_id,

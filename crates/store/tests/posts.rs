@@ -69,11 +69,23 @@ async fn post(
     visibility: &str,
     age: Duration,
 ) -> i64 {
+    post_on(pool, REMOTE, remote_id, account_id, visibility, age).await
+}
+
+/// Inserts one status on an explicit instance and returns its local id.
+async fn post_on(
+    pool: &PgPool,
+    host: &str,
+    remote_id: i64,
+    account_id: i64,
+    visibility: &str,
+    age: Duration,
+) -> i64 {
     sqlx::query_scalar::<_, i64>(
         "INSERT INTO status (instance_host, remote_id, account_id, content, visibility, created_at) \
          VALUES ($1, $2, $3, 'post ' || $2, $4, now() - ($5 * interval '1 second')) RETURNING id",
     )
-    .bind(REMOTE)
+    .bind(host)
     .bind(remote_id)
     .bind(account_id)
     .bind(visibility)
@@ -83,24 +95,136 @@ async fn post(
     .expect("insert the status")
 }
 
-/// Records an author dismissal; the event points at an `account` item because
-/// `recommendation_item_target_matches_kind` forbids a `post` item from carrying the
-/// `account_id` the dismissal filter joins on.
-async fn dismiss_author(pool: &PgPool, user_id: Uuid, account_id: i64, key: u8) {
+/// Records a rejection (`dismiss` or `not_interested`) of an author; the event points
+/// at an `account` item because `recommendation_item_target_matches_kind` forbids a
+/// `post` item from carrying an `account_id`.
+async fn reject_author(pool: &PgPool, user_id: Uuid, account_id: i64, kind: &str, key: u8) {
     sqlx::query(
         "WITH new_item AS ( \
              INSERT INTO recommendation_item (user_id, account_id, kind, score, model_version) \
              VALUES ($1, $2, 'account', 0.5, 0) RETURNING id \
          ) \
          INSERT INTO interaction_event (user_id, item_id, kind, client_ts, idempotency_key) \
-         SELECT $1, id, 'dismiss', now(), $3 FROM new_item",
+         SELECT $1, id, $3, now(), $4 FROM new_item",
     )
     .bind(user_id)
     .bind(account_id)
+    .bind(kind)
     .bind(vec![key; 32])
     .execute(pool)
     .await
-    .expect("record the dismissal of an author");
+    .expect("record the rejection of an author");
+}
+
+/// Records a rejection (`dismiss` or `not_interested`) of one post; because
+/// `recommendation_item_target_matches_kind` requires a `post` item to carry only
+/// `status_id`, this is the path the old author-only filter could never match.
+async fn reject_post(pool: &PgPool, user_id: Uuid, status_id: i64, kind: &str, key: u8) {
+    sqlx::query(
+        "WITH new_item AS ( \
+             INSERT INTO recommendation_item (user_id, status_id, kind, score, model_version) \
+             VALUES ($1, $2, 'post', 0.5, 0) RETURNING id \
+         ) \
+         INSERT INTO interaction_event (user_id, item_id, kind, client_ts, idempotency_key) \
+         SELECT $1, id, $3, now(), $4 FROM new_item",
+    )
+    .bind(user_id)
+    .bind(status_id)
+    .bind(kind)
+    .bind(vec![key; 32])
+    .execute(pool)
+    .await
+    .expect("record the rejection of a post");
+}
+
+/// Status ids returned by each of the seven post candidate queries, in query order.
+async fn every_pool_status_ids(pool: &PgPool, user_id: Uuid) -> Vec<(&'static str, Vec<i64>)> {
+    fn ids(rows: Vec<nodus_store::feed::posts::PostCandidate>) -> Vec<i64> {
+        rows.into_iter().map(|row| row.status_id).collect()
+    }
+
+    vec![
+        (
+            "candidates",
+            ids(posts::candidates(pool, user_id, 10)
+                .await
+                .expect("read candidates")),
+        ),
+        (
+            "fallback_candidates",
+            ids(posts::fallback_candidates(pool, user_id, 10)
+                .await
+                .expect("read fallback candidates")),
+        ),
+        (
+            "fresh_affinity_candidates",
+            ids(posts::fresh_affinity_candidates(pool, user_id, 10)
+                .await
+                .expect("read fresh affinity candidates")),
+        ),
+        (
+            "recent_candidates",
+            ids(posts::recent_candidates(pool, user_id, 10)
+                .await
+                .expect("read recent candidates")),
+        ),
+        (
+            "exploration_candidates",
+            ids(posts::exploration_candidates(pool, user_id, 10)
+                .await
+                .expect("read exploration candidates")),
+        ),
+        (
+            "trending_candidates",
+            ids(posts::trending_candidates(pool, user_id, 10)
+                .await
+                .expect("read trending candidates")),
+        ),
+        (
+            "personal_candidates",
+            ids(posts::personal_candidates(pool, user_id, 10)
+                .await
+                .expect("read personal candidates")),
+        ),
+    ]
+}
+
+/// Builds one target post that every candidate query would return, then returns its
+/// status and author ids. `me` follows two peers who both follow the target author,
+/// so the target is reachable through the affinity, public, trending, cold-start,
+/// exploration and personal rungs alike.
+async fn seed_post_returned_by_every_pool(pool: &PgPool) -> (Uuid, i64, i64) {
+    let (user_id, me) = seed_me(pool).await;
+    let peer_one = account(pool, REMOTE, 10, "peer1").await;
+    let peer_two = account(pool, REMOTE, 11, "peer2").await;
+    let author = candidate_author(pool, user_id, 12, "author", 0.8, false).await;
+    accounts::replace_follows(pool, me, &[peer_one, peer_two], "server_sync")
+        .await
+        .expect("me follows both peers");
+    accounts::replace_follows(pool, peer_one, &[author], "expansion")
+        .await
+        .expect("peer one follows the author");
+    accounts::replace_follows(pool, peer_two, &[author], "expansion")
+        .await
+        .expect("peer two follows the author");
+    let target = post(pool, 800, author, "public", Duration::hours(1)).await;
+    sqlx::query("UPDATE status SET favourites_count = 10, reblogs_count = 2 WHERE id = $1")
+        .bind(target)
+        .execute(pool)
+        .await
+        .expect("give the target enough engagement to trend");
+    (user_id, target, author)
+}
+
+/// Every candidate query returns exactly `expected` for the seeded target.
+async fn assert_every_pool_returns(pool: &PgPool, user_id: Uuid, expected: &[i64]) {
+    for (name, ids) in every_pool_status_ids(pool, user_id).await {
+        assert_eq!(
+            ids.as_slice(),
+            expected,
+            "{name} returned unexpected candidates: {ids:?}"
+        );
+    }
 }
 
 fn item(status_id: i64, score: f64) -> NewPostItem {
@@ -168,7 +292,7 @@ async fn a_dismissed_author_and_an_expired_affinity_contribute_nothing(pool: PgP
     post(&pool, 300, alice, "public", Duration::hours(1)).await;
     post(&pool, 301, bob, "public", Duration::hours(1)).await;
     let carol_post = post(&pool, 302, carol, "public", Duration::hours(1)).await;
-    dismiss_author(&pool, user_id, alice, 3).await;
+    reject_author(&pool, user_id, alice, "dismiss", 3).await;
 
     // alice is the strongest match but dismissed; bob's affinity has expired.
     let candidates = posts::candidates(&pool, user_id, 10)
@@ -636,4 +760,122 @@ async fn origin_fetched_posts_report_status_host_and_origin_id(pool: PgPool) {
         .await
         .expect("read the snapshot page without an origin id");
     assert_eq!(snapshot[0].account_remote_id, "");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_post_item_dismiss_excludes_the_post_from_every_pool(pool: PgPool) {
+    let (user_id, target, _) = seed_post_returned_by_every_pool(&pool).await;
+    assert_every_pool_returns(&pool, user_id, &[target]).await;
+
+    reject_post(&pool, user_id, target, "dismiss", 10).await;
+    assert_every_pool_returns(&pool, user_id, &[]).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_post_item_not_interested_excludes_the_post_from_every_pool(pool: PgPool) {
+    let (user_id, target, _) = seed_post_returned_by_every_pool(&pool).await;
+    assert_every_pool_returns(&pool, user_id, &[target]).await;
+
+    reject_post(&pool, user_id, target, "not_interested", 11).await;
+    assert_every_pool_returns(&pool, user_id, &[]).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_account_item_dismiss_excludes_the_author_from_every_pool(pool: PgPool) {
+    let (user_id, target, author) = seed_post_returned_by_every_pool(&pool).await;
+    assert_every_pool_returns(&pool, user_id, &[target]).await;
+
+    reject_author(&pool, user_id, author, "dismiss", 12).await;
+    assert_every_pool_returns(&pool, user_id, &[]).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_account_item_not_interested_excludes_the_author_from_every_pool(pool: PgPool) {
+    let (user_id, target, author) = seed_post_returned_by_every_pool(&pool).await;
+    assert_every_pool_returns(&pool, user_id, &[target]).await;
+
+    reject_author(&pool, user_id, author, "not_interested", 13).await;
+    assert_every_pool_returns(&pool, user_id, &[]).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn personal_candidates_honour_author_rejections_and_drop_self_and_followed(pool: PgPool) {
+    let (user_id, me) = seed_me(&pool).await;
+    let peer_one = account(&pool, REMOTE, 20, "peer1").await;
+    let peer_two = account(&pool, REMOTE, 21, "peer2").await;
+    let dismissed = account(&pool, REMOTE, 22, "dismissed").await;
+    let not_interested = account(&pool, REMOTE, 23, "not_interested").await;
+    let followed = account(&pool, REMOTE, 24, "followed").await;
+
+    accounts::replace_follows(&pool, me, &[peer_one, peer_two, followed], "server_sync")
+        .await
+        .expect("me follows the peers and the already-followed author");
+    accounts::replace_follows(&pool, peer_one, &[dismissed, not_interested], "expansion")
+        .await
+        .expect("peer one follows both shared authors");
+    accounts::replace_follows(&pool, peer_two, &[dismissed, not_interested], "expansion")
+        .await
+        .expect("peer two follows both shared authors");
+
+    let dismissed_post = post(&pool, 900, dismissed, "public", Duration::hours(2)).await;
+    let not_interested_post = post(&pool, 901, not_interested, "public", Duration::hours(2)).await;
+    let followed_post = post(&pool, 902, followed, "public", Duration::hours(2)).await;
+    let own_post = post_on(&pool, HOME, 903, me, "public", Duration::hours(2)).await;
+
+    // `shared` is the only rung with rows so far: the two peers both follow the
+    // rejected authors.
+    let baseline = posts::personal_candidates(&pool, user_id, 10)
+        .await
+        .expect("read the personal candidates before feedback");
+    let mut baseline_ids: Vec<i64> = baseline.iter().map(|row| row.status_id).collect();
+    baseline_ids.sort_unstable();
+    let mut expected = vec![dismissed_post, not_interested_post];
+    expected.sort_unstable();
+    assert_eq!(
+        baseline_ids, expected,
+        "the shared rung should surface both authors before feedback"
+    );
+
+    // Author-level rejections do not carry `status_id`, and the boost/click events
+    // pull the followed author and the reader into `acted`.
+    reject_author(&pool, user_id, dismissed, "dismiss", 20).await;
+    reject_author(&pool, user_id, not_interested, "not_interested", 21).await;
+    sqlx::query(
+        "WITH new_item AS ( \
+             INSERT INTO recommendation_item (user_id, status_id, kind, score, model_version) \
+             VALUES ($1, $2, 'post', 0.5, 0) RETURNING id \
+         ) \
+         INSERT INTO interaction_event (user_id, item_id, kind, client_ts, idempotency_key) \
+         SELECT $1, id, 'boost', now(), $3 FROM new_item",
+    )
+    .bind(user_id)
+    .bind(followed_post)
+    .bind(vec![22_u8; 32])
+    .execute(&pool)
+    .await
+    .expect("record a boost of the followed author's post");
+    sqlx::query(
+        "WITH new_item AS ( \
+             INSERT INTO recommendation_item (user_id, account_id, kind, score, model_version) \
+             VALUES ($1, $2, 'account', 0.5, 0) RETURNING id \
+         ) \
+         INSERT INTO interaction_event (user_id, item_id, kind, client_ts, idempotency_key) \
+         SELECT $1, id, 'click', now(), $3 FROM new_item",
+    )
+    .bind(user_id)
+    .bind(me)
+    .bind(vec![23_u8; 32])
+    .execute(&pool)
+    .await
+    .expect("record a click on the reader's own account item");
+
+    let rows = posts::personal_candidates(&pool, user_id, 10)
+        .await
+        .expect("read the personal candidates after feedback");
+    let ids: Vec<i64> = rows.iter().map(|row| row.status_id).collect();
+    assert!(
+        ids.is_empty(),
+        "rejected, followed and self authors must not be personal candidates; \
+         own post {own_post}, followed post {followed_post}, got {ids:?}"
+    );
 }
