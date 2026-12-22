@@ -30,6 +30,8 @@ fn author() -> Account {
         following_count: 0,
         statuses_count: 0,
         last_status_at: None,
+        moved_to: None,
+        also_known_as: Vec::new(),
         fields: Vec::new(),
     }
 }
