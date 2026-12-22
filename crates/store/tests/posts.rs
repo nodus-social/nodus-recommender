@@ -273,6 +273,53 @@ async fn followed_posts_fill_an_empty_affinity_pool(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn a_user_without_an_account_row_still_gets_a_post_feed(pool: PgPool) {
+    users::ensure_instance(&pool, HOME).await.expect("home");
+    users::ensure_instance(&pool, REMOTE).await.expect("remote");
+    let user = users::upsert(&pool, HOME, "1", "newcomer")
+        .await
+        .expect("user");
+    let account_row = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM account WHERE instance_host = $1 AND remote_id = $2",
+    )
+    .bind(HOME)
+    .bind("1")
+    .fetch_optional(&pool)
+    .await
+    .expect("look up the account row");
+    assert!(
+        account_row.is_none(),
+        "the user must not have an account row"
+    );
+
+    let alice = account(&pool, REMOTE, 70, "alice").await;
+    let fresh = post(&pool, 700, alice, "public", Duration::hours(1)).await;
+    sqlx::query("UPDATE status SET favourites_count = 10, reblogs_count = 2 WHERE id = $1")
+        .bind(fresh)
+        .execute(&pool)
+        .await
+        .expect("give the post some engagement");
+
+    let fallback = posts::fallback_candidates(&pool, user.id, 10)
+        .await
+        .expect("cold-start pool for a user without an account row");
+    let fallback_ids: Vec<i64> = fallback.iter().map(|row| row.status_id).collect();
+    assert_eq!(fallback_ids, vec![fresh]);
+
+    let recent = posts::recent_candidates(&pool, user.id, 10)
+        .await
+        .expect("recent pool for a user without an account row");
+    let recent_ids: Vec<i64> = recent.iter().map(|row| row.status_id).collect();
+    assert_eq!(recent_ids, vec![fresh]);
+
+    let trending = posts::trending_candidates(&pool, user.id, 10)
+        .await
+        .expect("trending pool for a user without an account row");
+    let trending_ids: Vec<i64> = trending.iter().map(|row| row.status_id).collect();
+    assert_eq!(trending_ids, vec![fresh]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn exploration_walks_past_the_people_the_user_follows(pool: PgPool) {
     let (user_id, me) = seed_me(&pool).await;
     let alice = account(&pool, REMOTE, 20, "alice").await;

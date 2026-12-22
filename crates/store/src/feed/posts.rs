@@ -90,7 +90,7 @@ pub async fn candidates(
         FROM account_affinity af
         JOIN account a ON a.id = af.account_id
         JOIN status s ON s.account_id = af.account_id
-        JOIN me ON true
+        LEFT JOIN me ON true
         WHERE af.user_id = $1
           AND af.expires_at > now()
           AND s.visibility IN ('public', 'unlisted')
@@ -169,7 +169,7 @@ pub async fn fallback_candidates(
             coalesce(s.emojis, '[]'::jsonb)                         AS emojis
         FROM status s
         JOIN account a ON a.id = s.account_id
-        JOIN me ON true
+        LEFT JOIN me ON true
         WHERE s.visibility IN ('public', 'unlisted')
           AND btrim(coalesce(s.content, '')) <> ''
           AND s.expires_at > now()
@@ -177,7 +177,7 @@ pub async fn fallback_candidates(
           AND a.moved_to_account_id IS NULL
           AND a.discoverable IS DISTINCT FROM false
           AND a.followers_count < 50000
-          AND a.id <> me.account_id
+          AND a.id IS DISTINCT FROM me.account_id
           AND NOT EXISTS (
               SELECT 1
               FROM interaction_event e
@@ -370,7 +370,7 @@ pub async fn fresh_affinity_candidates(
         FROM account_affinity af
         JOIN account a ON a.id = af.account_id
         JOIN status s ON s.account_id = af.account_id
-        JOIN me ON true
+        LEFT JOIN me ON true
         WHERE af.user_id = $1
           AND af.expires_at > now()
           AND s.visibility IN ('public', 'unlisted')
@@ -439,7 +439,7 @@ pub async fn recent_candidates(
             coalesce(s.emojis, '[]'::jsonb) AS emojis
         FROM status s
         JOIN account a ON a.id = s.account_id
-        JOIN me ON true
+        LEFT JOIN me ON true
         WHERE s.visibility IN ('public', 'unlisted')
           AND btrim(coalesce(s.content, '')) <> ''
           AND s.expires_at > now()
@@ -447,7 +447,7 @@ pub async fn recent_candidates(
           AND a.moved_to_account_id IS NULL
           AND a.discoverable IS DISTINCT FROM false
           AND a.followers_count < 50000
-          AND a.id <> me.account_id
+          AND a.id IS DISTINCT FROM me.account_id
           AND NOT EXISTS (
               SELECT 1 FROM follow_edge fe
               WHERE fe.follower_id = me.account_id AND fe.followee_id = a.id
@@ -550,10 +550,10 @@ pub async fn exploration_candidates(
             ORDER BY s.created_at DESC
             LIMIT 2
         ) s ON true
-        JOIN me ON true
+        LEFT JOIN me ON true
         WHERE a.moved_to_account_id IS NULL
           AND a.discoverable IS DISTINCT FROM false
-          AND a.id <> me.account_id
+          AND a.id IS DISTINCT FROM me.account_id
           AND NOT EXISTS (
               SELECT 1 FROM follow_edge fe
               WHERE fe.follower_id = me.account_id AND fe.followee_id = a.id
@@ -614,7 +614,7 @@ pub async fn trending_candidates(
             coalesce(s.emojis, '[]'::jsonb) AS emojis
         FROM status s
         JOIN account a ON a.id = s.account_id
-        JOIN me ON true
+        LEFT JOIN me ON true
         WHERE s.visibility IN ('public', 'unlisted')
           AND btrim(coalesce(s.content, '')) <> ''
           AND s.expires_at > now()
@@ -623,7 +623,7 @@ pub async fn trending_candidates(
           AND a.moved_to_account_id IS NULL
           AND a.discoverable IS DISTINCT FROM false
           AND a.followers_count < 50000
-          AND a.id <> me.account_id
+          AND a.id IS DISTINCT FROM me.account_id
           AND NOT EXISTS (
               SELECT 1 FROM follow_edge fe
               WHERE fe.follower_id = me.account_id AND fe.followee_id = a.id
