@@ -1,0 +1,78 @@
+# Builds the recommender image (Dockerfile, one image with two roles) and
+# publishes it to GHCR. Pull requests build the image but do not log in or
+# push; only pushes to main and v* tags (and dispatched runs on those refs)
+# publish.
+#
+# The build context is the superproject: the service depends on the SDK by
+# path (`../sdk/crates/...`), so the two checkouts below are laid out exactly
+# as the devcontainer mounts them, which is what the Dockerfile's COPY paths
+# expect. The Dockerfile is the source of truth for the build itself; the
+# operational notes live in docs/09-operations.md.
+
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+
+jobs:
+  image:
+    name: recommender image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # This repo lands at `recommender/` and the SDK at `sdk/` so that the
+      # workspace resolves `../sdk/crates/*` and the image is built from one
+      # commit of this repo against one commit of the SDK.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: recommender
+          fetch-depth: 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: nodus-social/nodus-sdk
+          ref: main
+          path: sdk
+          fetch-depth: 1
+
+      - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@318604b99e75e41977312d83839a89be02ca4893 # v5.9.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6debcef730109a75 # v6.9.0
+        with:
+          context: .
+          file: recommender/Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
