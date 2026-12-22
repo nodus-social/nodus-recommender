@@ -36,6 +36,13 @@ use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// How many ranked candidates a fresh snapshot keeps.
+///
+/// The wire page is smaller; the rest stay in `recommendation_item` so a cursor
+/// can keep reading the same order instead of asking the ranker to invent a
+/// second, inconsistent one.
+const SNAPSHOT_LIMIT: usize = 200;
+
 /// Ranks a new snapshot, records it, and returns it.
 ///
 /// Shared by the first page of [`super::accounts`] and by [`refresh`]: the two differ
@@ -60,9 +67,11 @@ pub(super) async fn fresh_page(
     let model_version = feed::active_model_version(&state.pool).await?;
     let now = OffsetDateTime::now_utc();
     // Fetch the full materialised candidate pool so scoring, diversity filtering,
-    // and exploration (ranks 51..200) operate over all eligible candidates rather
-    // than only the top `limit + 1` by raw affinity.
-    let candidate_limit = i64::try_from(CANDIDATE_LIMIT).unwrap_or(500).max(limit + 1);
+    // and exploration (ranks 51..200) can fill the snapshot window rather than
+    // only the requested page.
+    let candidate_limit = i64::try_from(CANDIDATE_LIMIT)
+        .unwrap_or(500)
+        .max(i64::try_from(SNAPSHOT_LIMIT).unwrap_or(0) + 1);
     let mut candidates = without_fresh_rejections(
         feed::candidates(&state.pool, user.id, candidate_limit, baseline).await?,
         now,
@@ -75,11 +84,10 @@ pub(super) async fn fresh_page(
     }
 
     let feed_id = Uuid::now_v7();
-    let page_limit = usize::try_from(limit).unwrap_or(0);
-    let (ranked, more) = select_page(
+    let (ranked, _) = select_page(
         candidates,
         &user.instance_host,
-        page_limit,
+        SNAPSHOT_LIMIT,
         seed_of(feed_id),
         now,
     );
@@ -98,7 +106,7 @@ pub(super) async fn fresh_page(
         .map(|(id, account)| (account, id))
         .collect();
 
-    let items = ranked
+    let all_items = ranked
         .into_iter()
         .filter_map(|(_, candidate)| {
             let item_id = *by_account.get(&candidate.account_id)?;
@@ -109,6 +117,9 @@ pub(super) async fn fresh_page(
             })
         })
         .collect::<Vec<_>>();
+    let keep = usize::try_from(limit).unwrap_or(0);
+    let more = all_items.len() > keep;
+    let items = all_items.into_iter().take(keep).collect::<Vec<_>>();
     let next_cursor =
         more.then(|| cursor::encode(feed_id, items.last().map_or(0, |item| item.item_id)));
     Ok(envelope(
