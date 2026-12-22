@@ -1,0 +1,16 @@
+[package]
+name = "nodus-net"
+description = "SSRF-safe outbound HTTP client policy shared by the services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nodus-core = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }

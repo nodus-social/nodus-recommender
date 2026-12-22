@@ -25,6 +25,7 @@ use nodus_client_core::model::{MigrationRefusal, PreferenceRefusal};
 use nodus_store::models::Job;
 
 mod budget;
+mod http;
 mod recompute_follow_through;
 mod recompute_similarity;
 mod refresh_account;

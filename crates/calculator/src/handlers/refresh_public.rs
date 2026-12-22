@@ -15,7 +15,7 @@ use nodus_cache::Budget;
 use nodus_client_core::InstanceApi;
 use nodus_client_core::model::{PageParams, StreamKind};
 use nodus_store::models::{Job, NewAccount};
-use nodus_store::{accounts, statuses, users};
+use nodus_store::{accounts, instances, statuses, users};
 use sqlx::PgPool;
 
 use super::budget;
@@ -60,6 +60,14 @@ impl Handler for RefreshPublic {
             let Some(host) = job.subject_id.as_deref() else {
                 return Err(JobError::permanent("refresh_public needs an instance host"));
             };
+            if instances::is_blocked(&self.pool, host)
+                .await
+                .map_err(|error| database(&error))?
+            {
+                return Err(JobError::permanent(format!(
+                    "instance `{host}` is blocked; refresh_public will not crawl it"
+                )));
+            }
             let Some(pooled) = users::pick_token(&self.pool, host, &[])
                 .await
                 .map_err(|error| database(&error))?

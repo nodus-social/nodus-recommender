@@ -244,7 +244,7 @@ pub async fn sync_callback(
         tracing::error!(error = %error, "opening the application secret failed");
         ApiError::Internal(crate::error::anyhow_detail::Detail(error.to_string()))
     })?;
-    let token = exchange_code(&host, &app, &client_secret, &params.code).await?;
+    let token = exchange_code(&state.http, &host, &app, &client_secret, &params.code).await?;
     let encrypted = sealer.seal(&token).map_err(|error| {
         tracing::error!(error = %error, "sealing a token failed");
         ApiError::Internal(crate::error::anyhow_detail::Detail(error.to_string()))
@@ -293,7 +293,7 @@ async fn app_for(
         .as_ref()
         .ok_or_else(|| ApiError::unavailable("sync_disabled", 3600))?;
     let redirect_uri = format!("{}/api/v1/sync/callback", state.config.public_base_url);
-    let registered = register_app(host, &redirect_uri).await?;
+    let registered = register_app(&state.http, host, &redirect_uri).await?;
     let sealed_secret = sealer.seal(&registered.client_secret).map_err(|error| {
         tracing::error!(error = %error, "sealing the application secret failed");
         ApiError::Internal(crate::error::anyhow_detail::Detail(error.to_string()))
@@ -327,14 +327,18 @@ struct IssuedToken {
 }
 
 /// Registers Nodus as an application on `host`.
-async fn register_app(host: &str, redirect_uri: &str) -> Result<RegisteredApp, ApiError> {
+async fn register_app(
+    http: &reqwest::Client,
+    host: &str,
+    redirect_uri: &str,
+) -> Result<RegisteredApp, ApiError> {
     let form = [
         ("client_name", "Nodus".to_owned()),
         ("redirect_uris", redirect_uri.to_owned()),
         ("scopes", SYNC_SCOPE.to_owned()),
         ("website", "https://github.com/nodus-social".to_owned()),
     ];
-    let response = reqwest::Client::new()
+    let response = http
         .post(format!("https://{host}/api/v1/apps"))
         .header(reqwest::header::CONTENT_TYPE, FORM_CONTENT_TYPE)
         .body(urlencode(&form))
@@ -356,6 +360,7 @@ async fn register_app(host: &str, redirect_uri: &str) -> Result<RegisteredApp, A
 
 /// Exchanges an authorization code for the token background sync will use.
 async fn exchange_code(
+    http: &reqwest::Client,
     host: &str,
     app: &nodus_store::sync_auth::InstanceApp,
     client_secret: &str,
@@ -369,7 +374,7 @@ async fn exchange_code(
         ("redirect_uri", app.redirect_uri.clone()),
         ("scope", SYNC_SCOPE.to_owned()),
     ];
-    let response = reqwest::Client::new()
+    let response = http
         .post(format!("https://{host}/oauth/token"))
         .header(reqwest::header::CONTENT_TYPE, FORM_CONTENT_TYPE)
         .body(urlencode(&form))

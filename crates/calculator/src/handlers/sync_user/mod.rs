@@ -40,7 +40,7 @@ use std::time::Duration;
 use nodus_cache::Budget;
 use nodus_store::accounts as store_accounts;
 use nodus_store::models::Job;
-use nodus_store::{jobs, users};
+use nodus_store::{instances, jobs, users};
 use sqlx::PgPool;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -92,6 +92,15 @@ impl SyncUser {
         subject: Subject,
         sealed: Vec<u8>,
     ) -> Result<(), JobError> {
+        if instances::is_blocked(&self.pool, &subject.instance_host)
+            .await
+            .map_err(|e| database(&e))?
+        {
+            return Err(JobError::permanent(format!(
+                "instance `{}` is blocked; sync_user will not crawl it",
+                subject.instance_host
+            )));
+        }
         let mut stored = Some(sealed);
         let mut excluded: Vec<[u8; 32]> = Vec::new();
         let mut revoked_subject = false;

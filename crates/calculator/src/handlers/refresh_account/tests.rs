@@ -8,7 +8,7 @@ use nodus_client_core::model::{Account, PreferenceRefusal, Status, Visibility};
 
 use nodus_client_core::Error as InstanceError;
 
-use super::fetch::{classify, map_status};
+use super::fetch::{classify, map_status, remote_acct};
 use crate::handlers::JobError;
 
 fn author() -> Account {
@@ -155,4 +155,38 @@ fn a_refused_preference_is_a_permanent_fact_about_the_request() {
     ));
     assert!(matches!(error, JobError::Permanent(_)));
     assert!(error.message().contains("posting:default:visibility"));
+}
+
+#[test]
+fn remote_acct_rejects_internal_and_ip_origins() {
+    for acct in [
+        "alice@127.0.0.1",
+        "alice@127.0.0.1:6379",
+        "alice@169.254.169.254",
+        "alice@10.0.0.1",
+        "alice@192.168.1.1",
+        "alice@[::1]",
+        "alice@localhost",
+        "alice@redis.nodus.svc:6379",
+        "alice@metadata.google.internal",
+        "alice@printer.local",
+        "alice@evil.example/path",
+        "alice@user@evil.example",
+        "@mastodon.social",
+        "alice@",
+    ] {
+        assert!(
+            remote_acct(acct).is_none(),
+            "expected rejected origin in {acct}"
+        );
+    }
+}
+
+#[test]
+fn remote_acct_normalizes_public_origins() {
+    assert_eq!(
+        remote_acct("alice@Mastodon.Social"),
+        Some(("alice", "mastodon.social".to_owned()))
+    );
+    assert_eq!(remote_acct("alice"), None);
 }

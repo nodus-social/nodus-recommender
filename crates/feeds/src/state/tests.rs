@@ -2,8 +2,12 @@
 
 use super::identity::{Identity, IdentityCache, VerificationCache};
 use super::shared::SharedIdentityCache;
+use crate::config::Config;
+use crate::state::AppState;
 use nodus_cache::{Cache, CacheError};
 use std::future::Future;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -208,4 +212,103 @@ async fn a_legacy_shared_entry_without_instance_host_is_treated_as_a_miss() {
         0,
         "an undecodable legacy entry must not populate local cache"
     );
+}
+
+fn test_config() -> Config {
+    Config {
+        database_url: String::new(),
+        listen_addr: "127.0.0.1:0".parse().expect("valid addr"),
+        web_origins: Vec::new(),
+        public_base_url: "http://127.0.0.1:3000".to_owned(),
+        sync_enabled: false,
+        max_connections: 1,
+        replicas: 1,
+        redis_url: None,
+        verify_cache_seconds: 600,
+        verify_cache_capacity: 64,
+        og_cache_seconds: 600,
+        connect_timeout: Duration::from_secs(5),
+        token_enc_key: None,
+    }
+}
+
+fn test_state() -> AppState {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://nodus@localhost/nodus")
+        .expect("a lazily connected pool is valid");
+    AppState::new(
+        pool,
+        test_config(),
+        Arc::new(nodus_cache::InMemoryCache::new()),
+    )
+}
+
+#[tokio::test]
+async fn outbound_http_refuses_a_hostname_that_resolves_to_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let port = listener.local_addr().expect("listener address").port();
+    let state = test_state();
+
+    let error = state
+        .http
+        .get(format!("http://localhost:{port}/api/v1/statuses/1"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .expect_err("a hostname resolving to loopback must be refused");
+    assert!(
+        format!("{error:#}").contains("non-public") || error.is_connect() || error.is_request(),
+        "unexpected error: {error}"
+    );
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("loopback target was contacted: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn outbound_http_does_not_follow_redirects_to_an_internal_target() {
+    let start = TcpListener::bind("127.0.0.1:0").expect("bind start listener");
+    let start_addr = start.local_addr().expect("start address");
+    let start_name = start_addr.port();
+    let target = TcpListener::bind("127.0.0.1:0").expect("bind target listener");
+    target.set_nonblocking(true).expect("nonblocking target");
+    let target_addr = target.local_addr().expect("target address");
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = start.accept().expect("accept start request");
+        let mut request = [0_u8; 1024];
+        let _ = stream.read(&mut request);
+        let response = "HTTP/1.1 302 Found\r\nLocation: http://target.test/secret\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n";
+        stream
+            .write_all(response.as_bytes())
+            .expect("write redirect response");
+        stream.flush().expect("flush redirect response");
+    });
+
+    // `state.http` has the production policy; map public-looking test names at the
+    // resolver override so the test can observe what the client connects to.
+    let client = nodus_net::builder()
+        .resolve("start.test", start_addr)
+        .resolve("target.test", target_addr)
+        .build()
+        .expect("test client");
+    let response = client
+        .get(format!("http://start.test:{start_name}/start"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .expect("the start server answers without following the redirect");
+    assert_eq!(response.status().as_u16(), 302);
+    server.join().expect("redirect server thread");
+
+    std::thread::sleep(Duration::from_millis(20));
+    match target.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("redirect target was contacted: {other:?}"),
+    }
 }

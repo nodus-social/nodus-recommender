@@ -23,6 +23,11 @@ fn sealer() -> Arc<TokenSealer> {
     Arc::new(TokenSealer::from_base64(KEY_B64).expect("the test key is valid"))
 }
 
+/// Tests reach loopback wiremock servers; production uses the SSRF-hardened client.
+fn plain_client() -> reqwest::Client {
+    reqwest::Client::builder().build().expect("test client")
+}
+
 fn account_json(id: i64, acct: &str, followers: u32) -> serde_json::Value {
     serde_json::json!({
         "id": id.to_string(),
@@ -103,6 +108,7 @@ async fn sync_user_walks_every_page_and_replaces_edges(pool: PgPool) {
         pool.clone(),
         SyncConfig::new(sealer(), 1_000.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_page_size(2),
     );
     let job = jobs::enqueue(&pool, &jobs::NewJob::sync_user(&user_id))
@@ -184,7 +190,9 @@ async fn a_revoked_token_is_permanent_and_clears_the_copy(pool: PgPool) {
 
     let handler = SyncUser::new(
         pool.clone(),
-        SyncConfig::new(sealer(), 1_000.0).with_scheme("http"),
+        SyncConfig::new(sealer(), 1_000.0)
+            .with_scheme("http")
+            .with_http_client(plain_client()),
     );
     jobs::enqueue(&pool, &jobs::NewJob::sync_user(&user_id))
         .await
@@ -231,7 +239,9 @@ async fn a_missing_scope_stops_before_the_first_request(pool: PgPool) {
 
     let handler = SyncUser::new(
         pool.clone(),
-        SyncConfig::new(sealer, 1_000.0).with_scheme("http"),
+        SyncConfig::new(sealer, 1_000.0)
+            .with_scheme("http")
+            .with_http_client(plain_client()),
     );
     jobs::enqueue(&pool, &jobs::NewJob::sync_user(&user.id))
         .await

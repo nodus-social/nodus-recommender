@@ -40,6 +40,9 @@ pub struct SyncConfig {
     /// Scheme used to reach an instance: `https`, except for a development instance
     /// that serves plain HTTP on localhost.
     pub scheme: String,
+    /// Outbound client override for tests that need to reach a loopback mock
+    /// instance. Production leaves this unset and gets the SSRF-hardened client.
+    http_client: Option<reqwest::Client>,
 }
 
 impl SyncConfig {
@@ -55,6 +58,7 @@ impl SyncConfig {
             budget_fraction: 1.0,
             budget: None,
             scheme: "https".to_owned(),
+            http_client: None,
         }
     }
 
@@ -70,6 +74,27 @@ impl SyncConfig {
     pub const fn with_page_size(mut self, page_size: u16) -> Self {
         self.page_size = page_size;
         self
+    }
+
+    /// Use `http` as the outbound client instead of the SSRF-hardened default.
+    ///
+    /// This exists for integration tests that reach a loopback mock instance;
+    /// production code leaves it unset so redirects are not followed and private
+    /// DNS answers are refused.
+    #[must_use]
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http_client = Some(http);
+        self
+    }
+
+    /// The outbound client for transports built from this configuration.
+    pub(crate) fn client(&self) -> reqwest::Client {
+        crate::handlers::http::client(self.http_client.as_ref())
+    }
+
+    /// The instance base URL for `host`, honoring the test client override.
+    pub(crate) fn instance(&self, host: &str) -> Result<nodus_client_core::Instance, String> {
+        crate::handlers::http::instance(host, &self.scheme, self.http_client.as_ref())
     }
 
     /// Talk to instances over `scheme` instead of `https`.

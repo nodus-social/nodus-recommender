@@ -15,6 +15,7 @@ workspace = true
 axum = { workspace = true }
 base64 = { version = "0.22", features = ["alloc"] }
 nodus-core = { workspace = true }
+nodus-net = { workspace = true }
 nodus-cache = { workspace = true, features = ["redis"] }
 nodus-shared = { workspace = true }
 nodus-store = { workspace = true }
@@ -25,6 +26,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tower-http = { workspace = true }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"] }
+reqwest = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }

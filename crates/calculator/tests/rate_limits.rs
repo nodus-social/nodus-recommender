@@ -22,6 +22,11 @@ fn sealer() -> Arc<TokenSealer> {
     Arc::new(TokenSealer::from_base64(KEY_B64).expect("valid test key"))
 }
 
+/// Tests reach loopback wiremock servers; production uses the SSRF-hardened client.
+fn plain_client() -> reqwest::Client {
+    reqwest::Client::builder().build().expect("test client")
+}
+
 fn bucket_hex(token: &str) -> String {
     let mut hex = String::with_capacity(64);
     for byte in fingerprint(token) {
@@ -131,6 +136,7 @@ async fn refresh_profile_enforces_budget_pacing_and_429_holds(pool: PgPool) {
         pool.clone(),
         SyncConfig::new(sealer.clone(), 100.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_budget(zero_budget),
     );
     let job = enqueue_and_claim(&pool, "refresh_profile", "account", &alice_id.to_string()).await;
@@ -173,6 +179,7 @@ async fn refresh_profile_enforces_budget_pacing_and_429_holds(pool: PgPool) {
         SyncConfig::new(sealer.clone(), 25.0)
             .with_budget_fraction(0.5)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_budget(paced_budget),
     );
     let started = Instant::now();
@@ -198,6 +205,7 @@ async fn refresh_profile_enforces_budget_pacing_and_429_holds(pool: PgPool) {
         pool.clone(),
         SyncConfig::new(sealer, 100.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_budget(hold_budget.clone()),
     );
     let job = enqueue_and_claim(&pool, "refresh_profile", "account", &alice_id.to_string()).await;
@@ -225,6 +233,7 @@ async fn refresh_public_enforces_budget_holds_on_429_and_sets_post_retention_day
         pool.clone(),
         RefreshConfig::new(sealer.clone(), 100.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_budget(zero_budget),
     );
     let job = enqueue_and_claim(&pool, "refresh_public", "instance", &host).await;
@@ -256,6 +265,7 @@ async fn refresh_public_enforces_budget_holds_on_429_and_sets_post_retention_day
         pool.clone(),
         RefreshConfig::new(sealer.clone(), 100.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_post_retention_days(45)
             .with_budget(budget),
     );
@@ -286,6 +296,7 @@ async fn refresh_public_enforces_budget_holds_on_429_and_sets_post_retention_day
         pool.clone(),
         RefreshConfig::new(sealer, 100.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_budget(hold_budget.clone()),
     );
     let job = enqueue_and_claim(&pool, "refresh_public", "instance", &host).await;
@@ -356,6 +367,7 @@ async fn refresh_account_shares_budget_across_concurrent_jobs_and_applies_post_d
         pool.clone(),
         RefreshConfig::new(sealer.clone(), 100.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_post_retention_days(45)
             .with_budget(shared_budget.clone()),
     );
@@ -363,6 +375,7 @@ async fn refresh_account_shares_budget_across_concurrent_jobs_and_applies_post_d
         pool.clone(),
         RefreshConfig::new(sealer, 100.0)
             .with_scheme("http")
+            .with_http_client(plain_client())
             .with_post_retention_days(45)
             .with_budget(shared_budget),
     );
