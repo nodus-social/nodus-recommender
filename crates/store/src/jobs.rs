@@ -219,6 +219,29 @@ pub async fn fail(
     Ok(())
 }
 
+/// Mark a job permanently failed, regardless of how many attempts remain.
+///
+/// A handler returns a permanent error only when retrying cannot help, so the row
+/// goes straight to `failed` and no later claim can pick it up. Without this the
+/// zero-backoff retry would spin through the remaining attempts on consecutive
+/// poll ticks.
+///
+/// # Errors
+///
+/// Propagates [`sqlx::Error`].
+pub async fn fail_permanent(pool: &PgPool, job_id: i64, error: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE job SET status = 'failed', finished_at = now(), locked_at = NULL, \
+             locked_by = NULL, last_error = $2, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(job_id)
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Return jobs whose worker stopped reporting back to the queue.
 ///
 /// A lease that outlives its holder means the process died. Those rows go back to
