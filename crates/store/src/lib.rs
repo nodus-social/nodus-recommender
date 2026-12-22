@@ -32,6 +32,7 @@ pub mod export;
 pub mod feed;
 pub mod feedback;
 pub mod follow_through;
+pub mod instances;
 pub mod jobs;
 pub mod models;
 pub mod profiles;

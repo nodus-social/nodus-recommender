@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use nodus_client_core::model::{LocalId, PageParams};
-use nodus_client_core::{Error as InstanceError, Instance, SyncApi};
+use nodus_client_core::{Error as InstanceError, SyncApi};
 use nodus_mastodon::HttpInstance;
 use nodus_store::accounts;
 use nodus_store::models::NewAccount;
@@ -45,14 +45,13 @@ impl SyncUser {
         subject: &Subject,
         is_own: bool,
     ) -> Result<(i64, Vec<i64>), AttemptError> {
-        let authority = format!("{}://{}", self.config.scheme, subject.instance_host);
-        let instance = Instance::parse(&authority).map_err(|e| {
+        let instance = self.config.instance(&subject.instance_host).map_err(|e| {
             AttemptError::Fatal(JobError::permanent(format!(
                 "`{}` is not a usable instance: {e}",
                 subject.instance_host
             )))
         })?;
-        let api = HttpInstance::new(&instance, token.secret.clone());
+        let api = HttpInstance::with_client(&instance, token.secret.clone(), self.config.client());
         let own_id = self.own_account(&api, token, subject, is_own).await?;
         let follows = self.collect_follows(&api, token, subject).await?;
         Ok((own_id, follows))

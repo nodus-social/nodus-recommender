@@ -22,6 +22,20 @@ fn sealer() -> Arc<TokenSealer> {
     Arc::new(TokenSealer::from_base64(KEY_B64).expect("valid test key"))
 }
 
+/// The production client is hardened against loopback targets; tests that mount a
+/// mock server on loopback opt out explicitly.
+fn plain_client() -> reqwest::Client {
+    reqwest::Client::builder().build().expect("test client")
+}
+
+/// A test client that maps a public-looking mock host to the loopback wiremock.
+fn client_resolving(domain: &str, address: std::net::SocketAddr) -> reqwest::Client {
+    reqwest::Client::builder()
+        .resolve(domain, address)
+        .build()
+        .expect("test client")
+}
+
 fn account_json(id: i64, acct: &str, followers: u32) -> serde_json::Value {
     serde_json::json!({
         "id": id.to_string(),
@@ -119,7 +133,9 @@ async fn local_account_crawl_decodes_citext_and_records_edges(pool: PgPool) {
 
     let handler = RefreshProfile::new(
         pool.clone(),
-        SyncConfig::new(sealer, 1_000.0).with_scheme("http"),
+        SyncConfig::new(sealer, 1_000.0)
+            .with_scheme("http")
+            .with_http_client(plain_client()),
     );
     let job = enqueue_and_claim(&pool, alice_id).await;
     handler
@@ -146,7 +162,7 @@ async fn local_account_crawl_decodes_citext_and_records_edges(pool: PgPool) {
 #[sqlx::test(migrations = "../store/migrations")]
 async fn remote_account_resolves_origin_id_creates_instance_and_maps_origin_edges(pool: PgPool) {
     let origin = MockServer::start().await;
-    let origin_host = origin.uri().trim_start_matches("http://").to_owned();
+    let origin_host = "origin.test".to_owned();
     let home_host = "home.test";
 
     // Only `home.test` exists in `instance`; `origin_host` does NOT exist yet.
@@ -208,7 +224,9 @@ async fn remote_account_resolves_origin_id_creates_instance_and_maps_origin_edge
 
     let handler = RefreshProfile::new(
         pool.clone(),
-        SyncConfig::new(sealer(), 1_000.0).with_scheme("http"),
+        SyncConfig::new(sealer(), 1_000.0)
+            .with_scheme("http")
+            .with_http_client(client_resolving(&origin_host, *origin.address())),
     );
     let job = enqueue_and_claim(&pool, alice_id).await;
     handler
@@ -258,7 +276,7 @@ async fn remote_account_resolves_origin_id_creates_instance_and_maps_origin_edge
 #[sqlx::test(migrations = "../store/migrations")]
 async fn remote_account_with_cached_remote_id_skips_lookup(pool: PgPool) {
     let origin = MockServer::start().await;
-    let origin_host = origin.uri().trim_start_matches("http://").to_owned();
+    let origin_host = "origin.test".to_owned();
     let home_host = "home.test";
     users::ensure_instance(&pool, home_host)
         .await
@@ -298,7 +316,9 @@ async fn remote_account_with_cached_remote_id_skips_lookup(pool: PgPool) {
 
     let handler = RefreshProfile::new(
         pool.clone(),
-        SyncConfig::new(sealer(), 1_000.0).with_scheme("http"),
+        SyncConfig::new(sealer(), 1_000.0)
+            .with_scheme("http")
+            .with_http_client(client_resolving(&origin_host, *origin.address())),
     );
     let job = enqueue_and_claim(&pool, alice_id).await;
     handler
@@ -319,7 +339,7 @@ async fn remote_account_with_cached_remote_id_skips_lookup(pool: PgPool) {
 #[sqlx::test(migrations = "../store/migrations")]
 async fn missing_remote_lookup_never_falls_back_to_local_shadow_id(pool: PgPool) {
     let origin = MockServer::start().await;
-    let origin_host = origin.uri().trim_start_matches("http://").to_owned();
+    let origin_host = "origin.test".to_owned();
     let home_host = "home.test";
     users::ensure_instance(&pool, home_host)
         .await
@@ -351,7 +371,9 @@ async fn missing_remote_lookup_never_falls_back_to_local_shadow_id(pool: PgPool)
 
     let handler = RefreshProfile::new(
         pool.clone(),
-        SyncConfig::new(sealer(), 1_000.0).with_scheme("http"),
+        SyncConfig::new(sealer(), 1_000.0)
+            .with_scheme("http")
+            .with_http_client(client_resolving(&origin_host, *origin.address())),
     );
     let job = enqueue_and_claim(&pool, ghost_id).await;
     let error = handler
