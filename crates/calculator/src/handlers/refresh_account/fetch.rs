@@ -11,14 +11,14 @@ use nodus_cache::Budget;
 use nodus_client_core::model::{
     LocalId, MediaAttachment, MediaKind, PageParams, Status, Visibility,
 };
-use nodus_client_core::{Error as InstanceError, Instance, InstanceApi};
+use nodus_client_core::{Error as InstanceError, InstanceApi};
+use nodus_core::is_plausible_host;
 use nodus_mastodon::{HttpInstance, ReqwestTransport};
 use nodus_misskey::MisskeyInstance;
 use nodus_shared::{PostEmoji, PostMedia};
-use nodus_store::accounts;
 use nodus_store::models::Account;
 use nodus_store::statuses::{self, NewStatus};
-use nodus_store::users;
+use nodus_store::{accounts, instances, users};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -61,26 +61,47 @@ pub(super) async fn run(
     };
 
     if let Some((user, origin)) = remote_acct(&account.acct) {
-        match refresh_remote(pool, config, budget, &account, user, origin).await {
-            Ok(written) => {
-                statuses::mark_account_fetched(pool, account_id)
-                    .await
-                    .map_err(|error| database(&error))?;
-                info!(
-                    account = account_id,
-                    host = origin,
-                    fetched = written,
-                    "refresh_account finished from the author's instance"
-                );
-                return Ok(written);
-            }
-            Err(error) => warn!(
+        if instances::is_blocked(pool, &origin)
+            .await
+            .map_err(|error| database(&error))?
+        {
+            warn!(
                 account = account_id,
-                host = origin,
-                ?error,
-                "origin refresh failed; trying the home instance"
-            ),
+                host = %origin,
+                "skipping blocked origin instance; trying the home instance"
+            );
+        } else {
+            match refresh_remote(pool, config, budget, &account, user, &origin).await {
+                Ok(written) => {
+                    statuses::mark_account_fetched(pool, account_id)
+                        .await
+                        .map_err(|error| database(&error))?;
+                    info!(
+                        account = account_id,
+                        host = %origin,
+                        fetched = written,
+                        "refresh_account finished from the author's instance"
+                    );
+                    return Ok(written);
+                }
+                Err(error) => warn!(
+                    account = account_id,
+                    host = %origin,
+                    ?error,
+                    "origin refresh failed; trying the home instance"
+                ),
+            }
         }
+    }
+
+    if instances::is_blocked(pool, &account.instance_host)
+        .await
+        .map_err(|error| database(&error))?
+    {
+        return Err(JobError::permanent(format!(
+            "instance `{}` is blocked; refresh_account will not crawl it",
+            account.instance_host
+        )));
     }
 
     let sealed = pick_token(pool, &account.instance_host).await?;
@@ -121,9 +142,17 @@ pub(super) async fn run(
 }
 
 /// The `user@host` an account actually lives on, when it is not local.
-fn remote_acct(acct: &str) -> Option<(&str, &str)> {
-    acct.split_once('@')
-        .filter(|(user, host)| !user.is_empty() && !host.is_empty())
+///
+/// The acct is instance-provided text, so the origin is returned only when it is a
+/// plausible public DNS name. An IP literal, port, userinfo or internal suffix is
+/// treated like a local handle: the refresh falls back to the home instance and
+/// never turns the origin into an outbound request.
+pub(super) fn remote_acct(acct: &str) -> Option<(&str, String)> {
+    let (user, host) = acct.split_once('@')?;
+    if user.is_empty() || !is_plausible_host(host) {
+        return None;
+    }
+    Some((user, host.to_ascii_lowercase()))
 }
 
 /// Read the canonical posts from the author's own instance, without a token.
@@ -235,11 +264,14 @@ pub(crate) fn public_transport(
     host: &str,
     config: &RefreshConfig,
 ) -> Result<HttpInstance, JobError> {
-    let authority = format!("{}://{host}", config.scheme);
-    let instance = Instance::parse(&authority).map_err(|error| {
+    let instance = config.instance(host).map_err(|error| {
         JobError::permanent(format!("`{host}` is not a usable instance: {error}"))
     })?;
-    Ok(HttpInstance::new(&instance, String::new()))
+    Ok(HttpInstance::with_client(
+        &instance,
+        String::new(),
+        config.client(),
+    ))
 }
 
 /// Build the Misskey client for an origin that is not Mastodon.
@@ -247,14 +279,13 @@ pub(crate) fn misskey_transport(
     host: &str,
     config: &RefreshConfig,
 ) -> Result<MisskeyInstance<ReqwestTransport>, JobError> {
-    let authority = format!("{}://{host}", config.scheme);
-    let instance = Instance::parse(&authority).map_err(|error| {
+    let instance = config.instance(host).map_err(|error| {
         JobError::permanent(format!("`{host}` is not a usable instance: {error}"))
     })?;
     Ok(MisskeyInstance::with_transport(
         &instance,
         String::new(),
-        ReqwestTransport::new(),
+        ReqwestTransport::with_client(config.client()),
     ))
 }
 
@@ -272,11 +303,13 @@ pub(crate) fn transport_with_bucket(
         )
     })?;
     let bucket = budget::secret_bucket(&secret);
-    let authority = format!("{}://{host}", config.scheme);
-    let instance = Instance::parse(&authority).map_err(|error| {
+    let instance = config.instance(host).map_err(|error| {
         JobError::permanent(format!("`{host}` is not a usable instance: {error}"))
     })?;
-    Ok((HttpInstance::new(&instance, secret), bucket))
+    Ok((
+        HttpInstance::with_client(&instance, secret, config.client()),
+        bucket,
+    ))
 }
 
 /// Walks at most `max_pages` pages, enforcing the shared budget and sleeping between requests.

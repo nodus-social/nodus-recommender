@@ -19,6 +19,11 @@ pub struct AppState {
     pub started_at: Instant,
     /// Outbound HTTP client, used to verify tokens and to sync on a user's behalf.
     /// One client for the process so connections and TLS sessions are reused.
+    ///
+    /// Built with redirects disabled and a resolver that only returns public
+    /// addresses, so an internal target cannot be reached by a redirect or DNS
+    /// rebinding. Callers still validate the host with [`nodus_core::is_plausible_host`]
+    /// before building a URL.
     pub http: reqwest::Client,
     /// Recently verified tokens, so the hot path does not call an instance.
     ///
@@ -45,7 +50,7 @@ impl AppState {
     /// Panics when the HTTP client cannot be built, which can only happen if the TLS
     /// backend is misconfigured — a condition worth failing at boot.
     pub fn new(pool: PgPool, config: Config, shared: Arc<dyn Cache>) -> Self {
-        let http = reqwest::Client::builder()
+        let http = nodus_net::builder()
             .timeout(Duration::from_secs(10))
             .user_agent(concat!("nodus/", env!("CARGO_PKG_VERSION")))
             .build()

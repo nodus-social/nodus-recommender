@@ -6,6 +6,7 @@ members = [
     "crates/calculator",
     "crates/feeds",
     "crates/cache",
+    "crates/net",
     "services/calculator",
     "services/feeds",
     "services/eval",
@@ -29,6 +30,7 @@ nodus-mastodon = { path = "../sdk/crates/mastodon", version = "0.1.0", default-f
 nodus-misskey = { path = "../sdk/crates/misskey", version = "0.1.0", default-features = false }
 
 nodus-core = { path = "crates/core", version = "0.1.0" }
+nodus-net = { path = "crates/net", version = "0.1.0" }
 nodus-store = { path = "crates/store", version = "0.1.0" }
 nodus-calculator = { path = "crates/calculator", version = "0.1.0" }
 nodus-cache = { path = "crates/cache", version = "0.1.0" }
@@ -41,6 +43,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 futures = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"] }
 
 # HTTP surface.
 axum = { version = "0.8", features = ["macros"] }

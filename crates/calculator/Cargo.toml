@@ -14,12 +14,14 @@ workspace = true
 [dependencies]
 nodus-client-core = { workspace = true }
 nodus-core = { workspace = true }
+nodus-net = { workspace = true }
 nodus-mastodon = { workspace = true, features = ["native"] }
 nodus-misskey = { workspace = true }
 nodus-shared = { workspace = true }
 nodus-store = { workspace = true }
 nodus-cache = { workspace = true, features = ["redis"] }
 futures = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 sqlx = { workspace = true }
 time = { workspace = true }

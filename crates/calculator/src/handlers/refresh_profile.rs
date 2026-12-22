@@ -29,11 +29,12 @@ use std::time::Duration;
 
 use nodus_cache::Budget;
 use nodus_client_core::model::{Account as InstanceAccount, LocalId, PageParams};
-use nodus_client_core::{Error as InstanceError, Instance, InstanceApi, SyncApi};
+use nodus_client_core::{Error as InstanceError, InstanceApi, SyncApi};
+use nodus_core::is_plausible_host;
 use nodus_mastodon::HttpInstance;
 use nodus_store::models::{Job, NewAccount};
 use nodus_store::profiles::{self, EdgeKind, EdgeSource, SimilarityRow};
-use nodus_store::{accounts, affinity, users};
+use nodus_store::{accounts, affinity, instances, users};
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
@@ -144,9 +145,27 @@ impl RefreshProfile {
         target: &Target,
         account_id: i64,
     ) -> Result<(String, HttpInstance, String, LocalId, bool, bool), JobError> {
-        let remote = remote_acct(&target.acct);
-        let (host, secret) = if let Some((_, origin)) = remote {
-            (origin.to_owned(), String::new())
+        let remote = match remote_acct(&target.acct) {
+            AcctOrigin::Local => None,
+            AcctOrigin::Remote { user, host } => Some((user, host)),
+            AcctOrigin::Invalid(origin) => {
+                return Err(JobError::permanent(format!(
+                    "`{origin}` is not a valid instance origin for account `{}`",
+                    target.acct
+                )));
+            }
+        };
+        if instances::is_blocked(&self.pool, &target.instance_host)
+            .await
+            .map_err(|error| database(&error))?
+        {
+            return Err(JobError::permanent(format!(
+                "instance `{}` is blocked; refresh_profile will not crawl it",
+                target.instance_host
+            )));
+        }
+        let (host, secret) = if let Some((_, origin)) = &remote {
+            (origin.clone(), String::new())
         } else {
             let Some(pooled) = users::pick_token(&self.pool, &target.instance_host, &[])
                 .await
@@ -172,13 +191,20 @@ impl RefreshProfile {
                 })?;
             (target.instance_host.clone(), secret)
         };
+        if instances::is_blocked(&self.pool, &host)
+            .await
+            .map_err(|error| database(&error))?
+        {
+            return Err(JobError::permanent(format!(
+                "instance `{host}` is blocked; refresh_profile will not crawl it"
+            )));
+        }
 
         let bucket = budget::secret_bucket(&secret);
-        let authority = format!("{}://{host}", self.config.scheme);
-        let instance = Instance::parse(&authority).map_err(|error| {
+        let instance = self.config.instance(&host).map_err(|error| {
             JobError::permanent(format!("`{host}` is not a usable instance: {error}"))
         })?;
-        let api = HttpInstance::new(&instance, secret);
+        let api = HttpInstance::with_client(&instance, secret, self.config.client());
         let (me_id, did_lookup) = if let Some((user, _)) = remote {
             self.resolve_remote_id(
                 &api,
@@ -483,10 +509,29 @@ impl Handler for RefreshProfile {
     }
 }
 
-/// The `user@host` an account actually lives on, when it is not local.
-fn remote_acct(acct: &str) -> Option<(&str, &str)> {
-    acct.split_once('@')
-        .filter(|(user, host)| !user.is_empty() && !host.is_empty())
+/// Where an account's `acct` says it lives.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AcctOrigin<'a> {
+    /// A local handle: no `@host` suffix.
+    Local,
+    /// A remote handle with a plausible public DNS origin (lower-cased).
+    Remote { user: &'a str, host: String },
+    /// A handle whose origin is not a plausible public DNS name.
+    Invalid(String),
+}
+
+/// Split a federated `user@host` and validate the origin as a public DNS name.
+pub(super) fn remote_acct(acct: &str) -> AcctOrigin<'_> {
+    let Some((user, host)) = acct.split_once('@') else {
+        return AcctOrigin::Local;
+    };
+    if user.is_empty() || host.is_empty() || !is_plausible_host(host) {
+        return AcctOrigin::Invalid(host.to_owned());
+    }
+    AcctOrigin::Remote {
+        user,
+        host: host.to_ascii_lowercase(),
+    }
 }
 
 /// Maps an unauthenticated `account_lookup` failure on a remote origin onto `JobError`.
@@ -564,7 +609,7 @@ fn cosine(left: &HashSet<i64>, right: &HashSet<i64>) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_origin_lookup, cosine};
+    use super::{AcctOrigin, classify_origin_lookup, cosine, remote_acct};
     use std::collections::HashSet;
 
     fn set(ids: &[i64]) -> HashSet<i64> {
@@ -615,5 +660,42 @@ mod tests {
     fn an_empty_graph_is_like_nothing() {
         assert!(cosine(&set(&[]), &set(&[1])).abs() < f32::EPSILON);
         assert!(cosine(&set(&[1]), &set(&[])).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn remote_acct_rejects_internal_and_ip_origins() {
+        for acct in [
+            "alice@127.0.0.1",
+            "alice@127.0.0.1:6379",
+            "alice@169.254.169.254",
+            "alice@10.0.0.1",
+            "alice@192.168.1.1",
+            "alice@[::1]",
+            "alice@localhost",
+            "alice@redis.nodus.svc:6379",
+            "alice@metadata.google.internal",
+            "alice@printer.local",
+            "alice@evil.example/path",
+            "alice@user@evil.example",
+            "@mastodon.social",
+            "alice@",
+        ] {
+            assert!(
+                matches!(remote_acct(acct), AcctOrigin::Invalid(_)),
+                "expected rejected origin in {acct}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_acct_normalizes_public_origins_and_recognizes_local_handles() {
+        assert_eq!(remote_acct("alice"), AcctOrigin::Local);
+        assert_eq!(
+            remote_acct("alice@Mastodon.Social"),
+            AcctOrigin::Remote {
+                user: "alice",
+                host: "mastodon.social".to_owned(),
+            }
+        );
     }
 }
