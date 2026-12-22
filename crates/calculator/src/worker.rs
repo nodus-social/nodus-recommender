@@ -202,19 +202,19 @@ impl Worker {
     }
 
     async fn record_failure(&self, job: &Job, failure: &JobError) -> bool {
-        let (after, permanent) = match failure {
-            JobError::Retry { after, .. } => (*after, false),
-            JobError::Permanent(_) => (Duration::ZERO, true),
+        let result = match failure {
+            JobError::Retry { after, .. } => {
+                jobs::fail(&self.pool, job.id, failure.message(), sql_duration(*after)).await
+            }
+            JobError::Permanent(_) => {
+                jobs::fail_permanent(&self.pool, job.id, failure.message()).await
+            }
         };
-        if let Err(error) =
-            jobs::fail(&self.pool, job.id, failure.message(), sql_duration(after)).await
-        {
+        if let Err(error) = result {
             error!(job = job.id, %error, "failed to record failure");
             return false;
         }
-        if permanent {
-            warn!(job = job.id, kind = %job.kind, reason = failure.message(), "failed permanently");
-        } else {
+        if let JobError::Retry { after, .. } = failure {
             info!(
                 job = job.id,
                 kind = %job.kind,
@@ -223,6 +223,8 @@ impl Worker {
                 attempt = job.attempts,
                 "will retry"
             );
+        } else {
+            warn!(job = job.id, kind = %job.kind, reason = failure.message(), "failed permanently");
         }
         // A retry is a normal outcome, not a lost job.
         true
