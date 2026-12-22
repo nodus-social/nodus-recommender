@@ -7,7 +7,7 @@ use nodus_store::accounts;
 use nodus_store::models::NewAccount;
 use nodus_store::users;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use time::{Duration, OffsetDateTime};
@@ -586,5 +586,90 @@ async fn accounts_and_refresh_return_active_model_version(pool: PgPool) {
     assert_eq!(
         continued.model_version, 7,
         "cursor page must report active model_version"
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn accounts_walks_the_persisted_snapshot_across_pages(pool: PgPool) {
+    let (state, headers, user) =
+        authenticated_state_and_headers(pool.clone(), "home.test", "me").await;
+
+    let mut new_accounts = vec![new_account("home.test", 1, "me")];
+    for i in 0..15_i64 {
+        let host = format!("remote{i:02}.test");
+        users::ensure_instance(&pool, &host).await.unwrap();
+        new_accounts.push(new_account(&host, i + 1, &format!("u{i:02}@{host}")));
+    }
+    accounts::upsert_many(&pool, &new_accounts).await.unwrap();
+
+    let mut expected = HashSet::new();
+    for i in 0..15_i64 {
+        let host = format!("remote{i:02}.test");
+        let id = accounts::find_id(&pool, &host, &(i + 1).to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        #[expect(clippy::cast_precision_loss, reason = "small test index")]
+        let affinity = 0.9 - (i as f32) * 0.01;
+        insert_affinity(&pool, user.id, id, affinity).await;
+        expected.insert(format!("u{i:02}@{host}"));
+    }
+
+    let mut page = accounts(
+        State(state.clone()),
+        headers.clone(),
+        Query(FeedParams {
+            limit: Some(5),
+            cursor: None,
+            refresh: None,
+        }),
+    )
+    .await
+    .expect("first page succeeds")
+    .0;
+
+    let mut page_count = 0_usize;
+    let mut item_ids = HashSet::new();
+    let mut accts = HashSet::new();
+    loop {
+        page_count += 1;
+        assert_eq!(
+            page.items.len(),
+            5,
+            "page {page_count} should hold five items"
+        );
+        for item in &page.items {
+            assert!(
+                item_ids.insert(item.item_id),
+                "item {} appeared twice",
+                item.item_id
+            );
+            accts.insert(item.account.acct.clone());
+        }
+        let Some(next) = page.next_cursor.clone() else {
+            break;
+        };
+        page = accounts(
+            State(state.clone()),
+            headers.clone(),
+            Query(FeedParams {
+                limit: Some(5),
+                cursor: Some(next),
+                refresh: None,
+            }),
+        )
+        .await
+        .expect("cursor page succeeds")
+        .0;
+    }
+
+    assert_eq!(
+        page_count, 3,
+        "15 candidates at five per page is three pages"
+    );
+    assert_eq!(item_ids.len(), 15, "every candidate is served once");
+    assert_eq!(
+        accts, expected,
+        "the pages together hold the full candidate set"
     );
 }
