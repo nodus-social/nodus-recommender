@@ -320,7 +320,7 @@ pub async fn refresh(
     // The snapshot being left behind must belong to this reader and must still be
     // continuable; refreshing a stranger's id would otherwise create a snapshot from
     // someone else's scroll position.
-    ensure_continuable(&state, user.id, superseded).await?;
+    ensure_continuable(&state, user.id, superseded, feed::SnapshotKind::Account).await?;
 
     let limit = params
         .limit

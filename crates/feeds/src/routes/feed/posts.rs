@@ -61,7 +61,7 @@ pub async fn posts(
         let (feed_id, after) = cursor::decode(cursor).ok_or_else(|| {
             ApiError::bad_request("invalid_cursor", "cursor was not issued by this service")
         })?;
-        ensure_continuable(&state, user.id, feed_id).await?;
+        ensure_continuable(&state, user.id, feed_id, feed::SnapshotKind::Post).await?;
         let rows = feed::posts::page(&state.pool, user.id, feed_id, after, limit + 1).await?;
         let keep = usize::try_from(limit).unwrap_or(0);
         let more = rows.len() > keep;
