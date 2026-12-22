@@ -84,9 +84,11 @@ pub(super) async fn fresh_page(
     }
 
     let feed_id = Uuid::now_v7();
-    let (ranked, _) = select_page(
+    let keep = usize::try_from(limit).unwrap_or(0);
+    let ranked = select_snapshot(
         candidates,
         &user.instance_host,
+        keep,
         SNAPSHOT_LIMIT,
         seed_of(feed_id),
         now,
@@ -117,7 +119,6 @@ pub(super) async fn fresh_page(
             })
         })
         .collect::<Vec<_>>();
-    let keep = usize::try_from(limit).unwrap_or(0);
     let more = all_items.len() > keep;
     let items = all_items.into_iter().take(keep).collect::<Vec<_>>();
     let next_cursor =
@@ -132,16 +133,22 @@ pub(super) async fn fresh_page(
     ))
 }
 
-/// Scores, sorts, diversifies, and plans one page of candidates.
-fn select_page(
+/// Scores, sorts, diversifies, and orders one snapshot window.
+///
+/// The requested page is planned with `page_limit` — not with the window size — so
+/// its explore slots land where the reader will actually see them. The rest of the
+/// window is the remaining diversified ranking, deduplicated against the page, so a
+/// cursor can keep reading the same snapshot instead of re-ranking it.
+fn select_snapshot(
     candidates: Vec<Candidate>,
     home_instance: &str,
-    limit: usize,
+    page_limit: usize,
+    window_limit: usize,
     seed: u64,
     now: OffsetDateTime,
-) -> (Vec<(f64, Candidate)>, bool) {
-    if candidates.is_empty() || limit == 0 {
-        return (Vec::new(), !candidates.is_empty());
+) -> Vec<(f64, Candidate)> {
+    if candidates.is_empty() || page_limit == 0 || window_limit == 0 {
+        return Vec::new();
     }
 
     let weights = RankingWeights::default();
@@ -182,19 +189,33 @@ fn select_page(
 
     // The page is planned over the scored, diversified list because exploration is
     // about positions (D26 needs explore slots from below the head to keep producing
-    // evidence about accounts the ranking has given up on).
-    let mut plan = page::plan(diversified.len(), limit, seed);
+    // evidence about accounts the ranking has given up on). Planning the requested
+    // page, rather than the whole window, keeps its explore slot inside the returned
+    // page instead of burying it past the first `limit` items.
+    let mut plan = page::plan(diversified.len(), page_limit, seed);
     let _ = page::promote_recovery(&mut plan, &diversified, |(_, candidate)| {
         recovering(candidate, now)
     });
     enforce_explore_instance_cap(&mut plan, &diversified);
 
-    let more = plan.more;
-    let selected = page::select(&diversified, &plan)
+    // The page comes first, in its planned order; the rest of the window is the
+    // diversified ranking minus whatever the page already took (the explore slot
+    // overlaps ranks below the head, so dedupe by index).
+    let used: HashSet<usize> = plan.indices().into_iter().collect();
+    let mut snapshot: Vec<(f64, Candidate)> = page::select(&diversified, &plan)
         .into_iter()
         .cloned()
         .collect();
-    (selected, more)
+    snapshot.truncate(window_limit);
+    for (index, candidate) in diversified.into_iter().enumerate() {
+        if snapshot.len() >= window_limit {
+            break;
+        }
+        if !used.contains(&index) {
+            snapshot.push(candidate);
+        }
+    }
+    snapshot
 }
 
 /// Ensures appended explore slots also respect the per-instance window cap.
@@ -345,7 +366,7 @@ pub async fn refresh(
 
 #[cfg(test)]
 mod tests {
-    use super::{enforce_explore_instance_cap, select_page};
+    use super::{SNAPSHOT_LIMIT, enforce_explore_instance_cap, select_snapshot};
     use crate::routes::feed::page::Plan;
     use nodus_core::diversity::{INSTANCE_WINDOW, MAX_PER_INSTANCE};
     use nodus_store::feed::Candidate;
@@ -384,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn select_page_orders_by_all_ranking_signals_and_respects_sliding_window_cap() {
+    fn select_snapshot_orders_by_all_ranking_signals_and_respects_sliding_window_cap() {
         let now = OffsetDateTime::now_utc();
         let mut candidates = Vec::new();
         // 5 high-affinity candidates from the same instance; only 2 may appear in any
@@ -407,9 +428,10 @@ mod tests {
         boosted.last_shown_at = Some(now - Duration::hours(2));
         candidates.push(boosted);
 
-        let (selected, more) = select_page(candidates, "home.test", 15, 42, now);
-        assert!(more);
-        assert_eq!(selected.len(), 15);
+        // The page plan takes 15; the snapshot keeps the rest of the diversified
+        // ranking (17 candidates survived the instance cap) up to SNAPSHOT_LIMIT.
+        let selected = select_snapshot(candidates, "home.test", 15, SNAPSHOT_LIMIT, 42, now);
+        assert_eq!(selected.len(), 17);
         // `boosted` scored 0.50 + ~0.20 (fresh) + 0.10 (local) + ~0.15 (stability) + support > 0.99?
         // Wait: 0.50 + 0.20 + 0.10 + 0.15 = 0.95 (below 0.99 and 0.98, above 0.70!).
         assert_eq!(selected[0].1.account_id, 1);
