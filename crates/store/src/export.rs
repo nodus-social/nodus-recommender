@@ -67,8 +67,9 @@ pub struct ExportUser {
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct ExportFollow {
     pub account_acct: String,
-    /// The followed account's id on its own instance.
-    pub account_id: i64,
+    /// The followed account's id on its own instance, verbatim: a number on Mastodon,
+    /// a ULID on nodus.
+    pub account_id: String,
     /// First time we observed the edge (`follow_edge.first_seen_at`).
     pub created_at: OffsetDateTime,
 }
@@ -226,7 +227,7 @@ mod tests {
             },
             follows: vec![ExportFollow {
                 account_acct: "bob@example.social".to_owned(),
-                account_id: 2,
+                account_id: "2".to_owned(),
                 created_at: at,
             }],
             engagements: vec![ExportEngagement {

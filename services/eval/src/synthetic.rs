@@ -163,7 +163,9 @@ pub async fn seed(pool: &PgPool, shape: Shape, seed: u64) -> Result<(), sqlx::Er
     // The app users sign in as their own accounts, so `app_user` and `account` agree on
     // (instance_host, instance_account_id) — which is the join the graph loader uses.
     for user in 0..shape.users {
-        let remote_id = i64::try_from(user + 1).unwrap_or(1);
+        // The account id is text since migration 0017; the seeder still numbers its
+        // accounts, so the number goes in as its own decimal spelling.
+        let remote_id = (user + 1).to_string();
         sqlx::query(
             "INSERT INTO app_user (instance_host, instance_account_id, acct) \
              VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -188,35 +190,42 @@ async fn insert_accounts(
     rng: &mut Rng,
 ) -> Result<HashMap<usize, i64>, sqlx::Error> {
     for ordinal in 0..shape.accounts {
-        let followers: i64 = if ordinal % 10 == 0 {
-            20_000 + i64::try_from(rng.below(180_000)).unwrap_or(0)
+        let followers: i32 = if ordinal % 10 == 0 {
+            20_000 + i32::try_from(rng.below(180_000)).unwrap_or(0)
         } else {
-            40 + i64::try_from(rng.below(4_000)).unwrap_or(0)
+            40 + i32::try_from(rng.below(4_000)).unwrap_or(0)
         };
         sqlx::query(
             "INSERT INTO account (instance_host, remote_id, acct, display_name, followers_count) \
              VALUES ($1, $2, $3, $3, $4)",
         )
         .bind(HOST)
-        .bind(i64::try_from(ordinal + 1).unwrap_or(0))
+        // `remote_id` is text since migration 0017; the ordinal is spelled out rather
+        // than bound as a number so the id survives as the instance would print it.
+        .bind((ordinal + 1).to_string())
         .bind(format!("synthetic{ordinal}"))
         .bind(followers)
         .execute(pool)
         .await?;
     }
 
-    Ok(sqlx::query_as::<_, (i64, i64)>(
+    Ok(sqlx::query_as::<_, (String, i64)>(
         "SELECT remote_id, id FROM account WHERE instance_host = $1",
     )
     .bind(HOST)
     .fetch_all(pool)
     .await?
     .into_iter()
+    // The id is the ordinal + 1 this function wrote, so reading it back recovers the
+    // ordinal the planted edges are keyed on.
     .map(|(remote_id, id)| {
         (
-            usize::try_from(remote_id).unwrap_or(0).saturating_sub(1),
+            remote_id.parse::<usize>().unwrap_or(0).saturating_sub(1),
             id,
         )
     })
     .collect())
 }
+
+#[cfg(test)]
+mod tests;
