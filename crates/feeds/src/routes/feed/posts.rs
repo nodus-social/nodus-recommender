@@ -28,6 +28,12 @@ use super::params::{DEFAULT_LIMIT, MAX_LIMIT, MIN_LIMIT, contract_gate, degraded
 /// reading the same order without asking the ranker to invent a second, inconsistent one.
 const SNAPSHOT_LIMIT: usize = 200;
 
+/// Most posts one author may contribute to a ranked snapshot.
+///
+/// Applied after scoring so the two kept posts are that author's best, not whichever
+/// two the candidate map happened to yield first.
+const MAX_POSTS_PER_AUTHOR: usize = 2;
+
 /// `GET /api/v1/feed/posts`
 ///
 /// # Errors
@@ -55,7 +61,8 @@ pub async fn posts(
         .limit
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(MIN_LIMIT, MAX_LIMIT);
-    let degraded = degraded_flag(user.sync_enabled, None);
+    let age = feed::similarity_age_hours(&state.pool, user.id).await?;
+    let degraded = degraded_flag(user.sync_enabled, age);
 
     if let Some(cursor) = params.cursor.as_deref() {
         let (feed_id, after) = cursor::decode(cursor).ok_or_else(|| {
@@ -136,6 +143,10 @@ pub async fn posts(
         }
     }
     let mut candidates = by_status.into_values().collect::<Vec<_>>();
+    // Cold start is a property of the personalised pool, before backfill dilutes it:
+    // once fallback rows are mixed in, "no candidates" would never be true again and
+    // the age floor in `rank` would be dead code.
+    let cold_start = candidates.is_empty();
     if candidates.len() < 40 {
         let mut backfill =
             feed::posts::fallback_candidates(&state.pool, user.id, SNAPSHOT_LIMIT as i64 + 1)
@@ -157,13 +168,6 @@ pub async fn posts(
                 .filter(|candidate| !known.contains(&candidate.status_id)),
         );
     }
-    // No single account may dominate the page, however loud its posts are.
-    let mut per_author = std::collections::HashMap::new();
-    candidates.retain(|candidate| {
-        let count = per_author.entry(candidate.account_id).or_insert(0_usize);
-        *count += 1;
-        *count <= 2
-    });
     let texts = feed::posts::interest_texts(&state.pool, user.id, 80)
         .await
         .unwrap_or_else(|error| {
@@ -180,7 +184,6 @@ pub async fn posts(
             "interest profile"
         );
     }
-    let cold_start = candidates.is_empty();
     let (ranked, _) = rank(candidates, now, SNAPSHOT_LIMIT, cold_start, &interests);
 
     let new_items = ranked
@@ -252,7 +255,10 @@ pub async fn posts(
 /// Rank first, truncate second: a candidate the scorer rejects (an ancient post with
 /// no engagement) must not consume a slot a better one could take. The tie-break on
 /// `status_id` keeps two equal scores from swapping places between identical requests,
-/// which matters because the page is persisted and read back by id.
+/// which matters because the page is persisted and read back by id. The per-author cap
+/// runs after the sort for the same reason: it must keep the author's best posts, not
+/// whichever ones the candidate map yielded first, and it must drop the rest before the
+/// page is filled so other authors can take those slots.
 fn rank(
     candidates: Vec<feed::posts::PostCandidate>,
     now: OffsetDateTime,
@@ -291,6 +297,13 @@ fn rank(
     ranked.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.status_id.cmp(&b.1.status_id))
+    });
+    // No single account may dominate the page, however loud its posts are.
+    let mut per_author = std::collections::HashMap::new();
+    ranked.retain(|(_, candidate)| {
+        let count = per_author.entry(candidate.account_id).or_insert(0_usize);
+        *count += 1;
+        *count <= MAX_POSTS_PER_AUTHOR
     });
     let more = ranked.len() > keep;
     ranked.truncate(keep);
