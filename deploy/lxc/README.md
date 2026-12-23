@@ -35,7 +35,10 @@ ssh root@hyper.luxuride.eu 'pct exec 118 -- bash -s' < recommender/deploy/lxc/ve
 * `install.sh` — packages, the `nodus` role (SUPERUSER, because the migrations create
   `citext` and `pg_trgm`), the `nodus` database, Redis, and the service user.
 * `setup.sh` — `/etc/nodus.env` (mode 0600, `TOKEN_ENC_KEY` generated once and never
-  rotated) and the two hardened units.
+  rotated, `NODUS_ALLOW_PRIVATE_HOSTS` set for the bridge host names) and the two
+  hardened units. On an existing deployment `/etc/nodus.env` is kept, so append
+  `NODUS_ALLOW_PRIVATE_HOSTS=nodus.luxuride.eu,mastodon.luxuride.eu` to it manually
+  before restarting the units.
 * `deploy.sh` — builds inside `rust:1-bookworm` and replaces the binaries.
 * `verify.sh` — endpoints, unit states, calculator log.
 

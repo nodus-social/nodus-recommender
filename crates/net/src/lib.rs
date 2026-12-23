@@ -4,8 +4,8 @@
 //! public-looking name that resolves to loopback/private/link-local
 //! space (including DNS rebinding), and an instance answering with a redirect to an
 //! internal URL that the HTTP client follows. [`builder`] closes both: every DNS
-//! answer is filtered through [`nodus_core::is_public_ip`], and redirects are never
-//! followed.
+//! answer is filtered through [`nodus_core::is_public_ip`] unless the host is
+//! operator-allowlisted (see below), and redirects are never followed.
 //!
 //! A proxy rule also refuses any URL whose host is not a plausible public name, which
 //! catches IP-literal URLs that `reqwest` would otherwise connect to without
@@ -48,9 +48,10 @@ static TRUSTED_HOSTS: OnceLock<HashSet<String>> = OnceLock::new();
 /// A resolver that hands out public unicast addresses, plus any address for the hosts
 /// the operator allowlisted in `NODUS_ALLOW_PRIVATE_HOSTS`.
 ///
-/// Filtering happens after every `lookup_host` answer, so a host with both public
-/// and internal answers only connects to the public ones, and a host with none is
-/// refused before a socket is opened.
+/// Filtering happens after every `lookup_host` answer. For a host not on the
+/// allowlist, a host with both public and internal answers only connects to the
+/// public ones, and a host with none is refused before a socket is opened. An
+/// allowlisted host keeps every answer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PublicResolver;
 
@@ -74,8 +75,9 @@ impl Resolve for PublicResolver {
     }
 }
 
-/// A client builder with redirects disabled, public-only DNS resolution, and a
-/// proxy rule that sends any non-plausible URL host to a refused loopback port.
+/// A client builder with redirects disabled, a DNS filter that keeps only public
+/// addresses unless the host is allowlisted, and a proxy rule that sends any
+/// non-plausible URL host to a refused loopback port.
 ///
 /// The proxy rule is what catches IP-literal and internal-name URLs before
 /// reqwest's connector can skip DNS for an IP literal. `NODUS_ALLOW_PRIVATE_HOSTS`

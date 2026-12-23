@@ -21,9 +21,10 @@ pub struct AppState {
     /// One client for the process so connections and TLS sessions are reused.
     ///
     /// Built with redirects disabled and a resolver that only returns public
-    /// addresses, so an internal target cannot be reached by a redirect or DNS
-    /// rebinding. Callers still validate the host with [`nodus_core::is_plausible_host`]
-    /// before building a URL.
+    /// addresses unless the operator allowlisted the host in
+    /// `NODUS_ALLOW_PRIVATE_HOSTS`, so an internal target cannot be reached by a
+    /// redirect or DNS rebinding. Callers still validate the host with
+    /// [`nodus_core::is_plausible_host`] before building a URL.
     pub http: reqwest::Client,
     /// Recently verified tokens, so the hot path does not call an instance.
     ///

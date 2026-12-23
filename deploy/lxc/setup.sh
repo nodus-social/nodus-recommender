@@ -20,6 +20,7 @@ REDIS_URL=redis://127.0.0.1:6379
 TOKEN_ENC_KEY=$(openssl rand -base64 32)
 PUBLIC_BASE_URL=${PUBLIC_BASE_URL}
 WEB_ORIGINS=${WEB_ORIGINS}
+NODUS_ALLOW_PRIVATE_HOSTS=nodus.luxuride.eu,mastodon.luxuride.eu
 RUST_LOG=info,nodus_feeds=debug,nodus_calculator=debug,sqlx=warn
 FEEDS_DB_MAX_CONNECTIONS=10
 CALCULATOR_DB_MAX_CONNECTIONS=4
@@ -30,6 +31,7 @@ EOF
   echo "==> wrote ${ENV_FILE}"
 else
   echo "==> kept existing ${ENV_FILE}"
+  echo "==> existing deployments must append NODUS_ALLOW_PRIVATE_HOSTS=nodus.luxuride.eu,mastodon.luxuride.eu to ${ENV_FILE} manually"
 fi
 chmod 0600 "${ENV_FILE}"
 
@@ -66,7 +68,9 @@ EOF
 # Public DNS points these at the host's public address, and hairpin NAT does not
 # reach that address from inside the bridge, so a service that verifies a token by
 # calling its own instance would fail with a 503 on every request. The local
-# address is the same Caddy instance, with the same certificates.
+# address is the same Caddy instance, with the same certificates. The matching
+# NODUS_ALLOW_PRIVATE_HOSTS entry written to `${ENV_FILE}` above lets those private
+# answers past the public address filter.
 if ! grep -q "mastodon.luxuride.eu" /etc/hosts; then
 	cat >> /etc/hosts <<'HOSTS'
 

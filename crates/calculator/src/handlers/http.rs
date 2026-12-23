@@ -1,8 +1,9 @@
 //! Outbound HTTP client construction shared by the calculator handlers.
 //!
 //! Every transport uses [`client`], so a redirect or a private DNS answer is
-//! refused everywhere a crawler talks to an instance — including the remote
-//! `account.acct` origins that are chosen by other instances.
+//! refused everywhere a crawler talks to an instance, unless the host is
+//! allowlisted in `NODUS_ALLOW_PRIVATE_HOSTS` — including the remote `account.acct`
+//! origins that are chosen by other instances.
 
 use std::time::Duration;
 
@@ -10,8 +11,9 @@ use std::time::Duration;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The client a transport should use: the caller-supplied override when one is
-/// configured, otherwise the SSRF-hardened default (redirects disabled, public-only
-/// DNS resolution).
+/// configured, otherwise the SSRF-hardened default (redirects disabled,
+/// public-only DNS resolution unless the host is allowlisted in
+/// `NODUS_ALLOW_PRIVATE_HOSTS`).
 pub(crate) fn client(overridden: Option<&reqwest::Client>) -> reqwest::Client {
     overridden.cloned().unwrap_or_else(|| {
         nodus_net::builder()

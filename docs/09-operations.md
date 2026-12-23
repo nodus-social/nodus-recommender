@@ -83,7 +83,9 @@ and shutdown survive together, which `cargo test` cannot.
 ## Configuration
 
 Everything through the environment; a typed `Config` struct fails fast at boot
-with the offending key named.
+with the offending key named. `NODUS_ALLOW_PRIVATE_HOSTS` is the exception: the shared
+`nodus-net` DNS policy reads it directly rather than through the typed `Config` (see
+the table).
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
@@ -92,6 +94,7 @@ with the offending key named.
 | `TOKEN_ENC_KEY` | yes | — | 32-byte key, base64; XChaCha20-Poly1305 |
 | `WEB_ORIGINS` | yes | — | comma-separated CORS allow-list |
 | `PUBLIC_BASE_URL` | yes | — | absolute links in export/emails-free flows |
+| `NODUS_ALLOW_PRIVATE_HOSTS` | no | — | comma-separated exact hostnames whose DNS answers bypass the public-address filter; default none, no wildcards. Set it when `/etc/hosts` maps the deployment's own domains to a private bridge address; it does not relax the IP-literal/non-plausible-host proxy rule |
 | `RUST_LOG` | no | `info,sqlx=warn` | `tracing-subscriber` filter |
 | `SYNC_ENABLED` | no | `true` | kill switch for the worker |
 | `SYNC_MAX_RPS_PER_HOST` | no | `1.0` | self-imposed ceiling |
