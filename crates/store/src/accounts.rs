@@ -5,6 +5,8 @@
 //! page of an instance response instead of one per row. That keeps the round-trip
 //! count independent of how many accounts a page contains.
 
+use std::collections::HashSet;
+
 use crate::models::{Account, NewAccount};
 use sqlx::PgPool;
 
@@ -19,24 +21,41 @@ const ACCOUNT_COLUMNS: &str = "id, instance_host::text AS instance_host, remote_
 /// count can fall, and keeping a stale maximum would inflate every popularity score
 /// derived from it.
 ///
+/// Duplicate `(instance_host, remote_id)` entries within one batch are collapsed,
+/// keeping the latest occurrence: a second reference to the same account in one page
+/// would otherwise make `ON CONFLICT DO UPDATE` fail with SQLSTATE `21000`. Hosts
+/// compare case-insensitively (`citext`), so the deduplication key is lowercased.
+///
 /// # Errors
 ///
 /// Propagates [`sqlx::Error`]. The caller must have ensured the `instance` rows exist
 /// (see [`crate::users::ensure_instance`]).
 pub async fn upsert_many(pool: &PgPool, accounts: &[NewAccount]) -> Result<u64, sqlx::Error> {
-    if accounts.is_empty() {
+    let mut seen = HashSet::new();
+    let mut retained: Vec<&NewAccount> = Vec::with_capacity(accounts.len());
+    for account in accounts.iter().rev() {
+        if seen.insert((
+            account.instance_host.to_ascii_lowercase(),
+            account.remote_id.as_str(),
+        )) {
+            retained.push(account);
+        }
+    }
+    retained.reverse();
+    if retained.is_empty() {
         return Ok(0);
     }
-    let hosts: Vec<String> = accounts.iter().map(|a| a.instance_host.clone()).collect();
-    let remote_ids: Vec<&str> = accounts.iter().map(|a| a.remote_id.as_str()).collect();
-    let accts: Vec<String> = accounts.iter().map(|a| a.acct.clone()).collect();
-    let names: Vec<Option<String>> = accounts.iter().map(|a| a.display_name.clone()).collect();
-    let followers: Vec<i32> = accounts.iter().map(|a| a.followers_count).collect();
-    let bots: Vec<bool> = accounts.iter().map(|a| a.bot).collect();
-    let locked: Vec<bool> = accounts.iter().map(|a| a.locked).collect();
-    let discoverable: Vec<Option<bool>> = accounts.iter().map(|a| a.discoverable).collect();
-    let indexable: Vec<Option<bool>> = accounts.iter().map(|a| a.indexable).collect();
-    let noindex: Vec<Option<bool>> = accounts.iter().map(|a| a.noindex).collect();
+
+    let hosts: Vec<String> = retained.iter().map(|a| a.instance_host.clone()).collect();
+    let remote_ids: Vec<&str> = retained.iter().map(|a| a.remote_id.as_str()).collect();
+    let accts: Vec<String> = retained.iter().map(|a| a.acct.clone()).collect();
+    let names: Vec<Option<String>> = retained.iter().map(|a| a.display_name.clone()).collect();
+    let followers: Vec<i32> = retained.iter().map(|a| a.followers_count).collect();
+    let bots: Vec<bool> = retained.iter().map(|a| a.bot).collect();
+    let locked: Vec<bool> = retained.iter().map(|a| a.locked).collect();
+    let discoverable: Vec<Option<bool>> = retained.iter().map(|a| a.discoverable).collect();
+    let indexable: Vec<Option<bool>> = retained.iter().map(|a| a.indexable).collect();
+    let noindex: Vec<Option<bool>> = retained.iter().map(|a| a.noindex).collect();
 
     let result = sqlx::query(
         "INSERT INTO account (instance_host, remote_id, acct, display_name, \

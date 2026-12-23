@@ -137,3 +137,32 @@ async fn upsert_and_update_for_days_honor_configured_post_retention_days(pool: P
     .expect("read updated expiry window");
     assert!((updated_days - 7.0).abs() < 0.01, "got {updated_days}");
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn update_by_url_for_days_refuses_non_retained_visibility(pool: PgPool) {
+    let host = "private-visibility.example";
+    let author = seed_author(&pool, host).await;
+    let stored = sample_status(host, author, "300");
+
+    let written = statuses::upsert_many(&pool, &[stored])
+        .await
+        .expect("upsert retained status");
+    assert_eq!(written, 1);
+
+    let mut private = sample_status(host, author, "300");
+    private.content = "<p>private</p>".to_owned();
+    private.visibility = "private".to_owned();
+    let updated = statuses::update_by_url_for_days(&pool, &private, 14)
+        .await
+        .expect("non-retained visibility must return false, not violate the CHECK");
+    assert!(!updated);
+
+    let content: String = sqlx::query_scalar(
+        "SELECT content FROM status WHERE instance_host = $1 AND remote_id = '300'",
+    )
+    .bind(host)
+    .fetch_one(&pool)
+    .await
+    .expect("read content");
+    assert_eq!(content, "<p>post 300</p>");
+}

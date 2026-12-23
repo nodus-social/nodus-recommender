@@ -17,6 +17,7 @@
 //! * [`peers_sharing`] only returns accounts that share at least one follow with the
 //!   subject, so a similarity pass costs one indexed scan instead of a cartesian product.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use sqlx::PgPool;
@@ -111,6 +112,11 @@ pub struct CrawlTarget {
 /// stopped following someone must stop contributing that edge. Edges from *other*
 /// sources are untouched, so a later crawl cannot erase what a token told us.
 ///
+/// Self-edges are dropped and duplicate `(kind, target)` entries are collapsed before
+/// the insert: a page that repeats a target would make `ON CONFLICT DO UPDATE` fail
+/// with SQLSTATE `21000`, and the `profile_edge_not_self` check would reject a
+/// self-edge, aborting the entire page.
+///
 /// # Errors
 ///
 /// Propagates [`sqlx::Error`]; a target id that does not exist is a foreign-key
@@ -121,6 +127,14 @@ pub async fn replace_edges(
     source: EdgeSource,
     edges: &[(EdgeKind, i64)],
 ) -> Result<u64, sqlx::Error> {
+    let mut seen = HashSet::new();
+    let mut retained: Vec<(EdgeKind, i64)> = Vec::with_capacity(edges.len());
+    for &(kind, target) in edges {
+        if target != account_id && seen.insert((kind, target)) {
+            retained.push((kind, target));
+        }
+    }
+
     let mut transaction = pool.begin().await?;
     sqlx::query("DELETE FROM profile_edge WHERE account_id = $1 AND source = $2")
         .bind(account_id)
@@ -128,13 +142,13 @@ pub async fn replace_edges(
         .execute(&mut *transaction)
         .await?;
 
-    if edges.is_empty() {
+    if retained.is_empty() {
         transaction.commit().await?;
         return Ok(0);
     }
 
-    let kinds: Vec<&str> = edges.iter().map(|(kind, _)| kind.as_str()).collect();
-    let targets: Vec<i64> = edges.iter().map(|(_, target)| *target).collect();
+    let kinds: Vec<&str> = retained.iter().map(|(kind, _)| kind.as_str()).collect();
+    let targets: Vec<i64> = retained.iter().map(|(_, target)| *target).collect();
     let inserted = sqlx::query(
         "INSERT INTO profile_edge (account_id, kind, target_account_id, source) \
          SELECT $1, kind, target, $2 \

@@ -198,6 +198,10 @@ pub async fn update_by_url(pool: &PgPool, status: &NewStatus) -> Result<bool, sq
 /// Refresh a status already stored under another instance's copy with an explicit
 /// retention window in days.
 ///
+/// A non-retained visibility is refused before the write, for the same reason
+/// [`upsert_many_for_days`] filters there: writing it would trip the table's `CHECK`
+/// constraint instead of returning `false`.
+///
 /// # Errors
 ///
 /// Propagates [`sqlx::Error`].
@@ -206,6 +210,9 @@ pub async fn update_by_url_for_days(
     status: &NewStatus,
     retention_days: u32,
 ) -> Result<bool, sqlx::Error> {
+    if !matches!(status.visibility.as_str(), "public" | "unlisted") {
+        return Ok(false);
+    }
     let Some(url) = status.url.as_deref().filter(|url| !url.is_empty()) else {
         return Ok(false);
     };
