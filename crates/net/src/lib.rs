@@ -12,8 +12,23 @@
 //! consulting the DNS resolver. Callers should still check hosts with
 //! [`nodus_core::is_plausible_host`] before building a URL so the failure is named at
 //! the boundary instead of surfacing as a transport error.
+//!
+//! # Operator allowlist
+//!
+//! A deployment that serves its own instance from the same host cannot reach it over
+//! the public address: hairpin NAT from the service container back to the host's own
+//! public IP does not work, so `/etc/hosts` maps the deployment's domains to the
+//! private bridge address instead, and the public-only filter would then refuse every
+//! request to them. The comma-separated host names in `NODUS_ALLOW_PRIVATE_HOSTS` are
+//! exempt from that filter: their DNS answers are used as resolved, private ones
+//! included. The list is empty unless an operator sets it, so no private host is
+//! reachable by default. The proxy rule is unchanged and still requires a plausible
+//! public name, so allowlisting an IP literal or an internal suffix does not make it
+//! reachable.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 
 use nodus_core::{is_plausible_host, is_public_ip};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -22,7 +37,16 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 /// connection target so reqwest fails instead of connecting to an internal host.
 const REFUSED_PROXY: &str = "http://127.0.0.1:0";
 
-/// A resolver that only hands out public unicast addresses.
+/// Comma-separated host names whose private DNS answers are allowed, for a deployment
+/// that reaches its own instance through a private bridge address in `/etc/hosts`.
+const ALLOW_PRIVATE_HOSTS_ENV: &str = "NODUS_ALLOW_PRIVATE_HOSTS";
+
+/// The parsed [`ALLOW_PRIVATE_HOSTS_ENV`], read once per process so the resolution
+/// policy cannot change between two connections of the same client.
+static TRUSTED_HOSTS: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// A resolver that hands out public unicast addresses, plus any address for the hosts
+/// the operator allowlisted in `NODUS_ALLOW_PRIVATE_HOSTS`.
 ///
 /// Filtering happens after every `lookup_host` answer, so a host with both public
 /// and internal answers only connects to the public ones, and a host with none is
@@ -37,9 +61,7 @@ impl Resolve for PublicResolver {
             let resolved = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
-            let addresses: Vec<SocketAddr> = resolved
-                .filter(|address| is_public_ip(address.ip()))
-                .collect();
+            let addresses = filter_addresses(&host, resolved, trusted_hosts());
             if addresses.is_empty() {
                 let error = std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -56,7 +78,8 @@ impl Resolve for PublicResolver {
 /// proxy rule that sends any non-plausible URL host to a refused loopback port.
 ///
 /// The proxy rule is what catches IP-literal and internal-name URLs before
-/// reqwest's connector can skip DNS for an IP literal.
+/// reqwest's connector can skip DNS for an IP literal. `NODUS_ALLOW_PRIVATE_HOSTS`
+/// relaxes only the DNS filter, never this rule.
 pub fn builder() -> reqwest::ClientBuilder {
     let refused = reqwest::Url::parse(REFUSED_PROXY).expect("the refused proxy URL is valid");
     reqwest::Client::builder()
@@ -68,56 +91,50 @@ pub fn builder() -> reqwest::ClientBuilder {
         }))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::str::FromStr;
-
-    use reqwest::dns::{Name, Resolve};
-
-    use super::PublicResolver;
-
-    async fn resolves(host: &str) -> bool {
-        let name = Name::from_str(host).expect("test host parses");
-        PublicResolver.resolve(name).await.is_ok()
-    }
-
-    #[tokio::test]
-    async fn localhost_is_refused() {
-        assert!(!resolves("localhost").await);
-    }
-
-    #[tokio::test]
-    async fn loopback_private_and_link_local_literals_are_refused() {
-        for host in [
-            "127.0.0.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "::1",
-            "fe80::1",
-        ] {
-            assert!(!resolves(host).await, "`{host}` must not resolve");
-        }
-    }
-
-    #[tokio::test]
-    async fn client_refuses_an_ip_literal_url_before_connecting() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
-        let addr = listener.local_addr().expect("listener address");
-        let client = super::builder().build().expect("client");
-
-        let _ = client
-            .get(format!("http://{addr}/"))
-            .send()
-            .await
-            .expect_err("an IP-literal URL must not connect");
-        match listener.accept() {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            other => panic!("IP-literal target was contacted: {other:?}"),
-        }
+/// Keep the `lookup_host` answers the policy permits for `host`: every answer for an
+/// allowlisted host, public unicast addresses only for anything else.
+fn filter_addresses(
+    host: &str,
+    answers: impl IntoIterator<Item = SocketAddr>,
+    allowlist: &HashSet<String>,
+) -> Vec<SocketAddr> {
+    let answers = answers.into_iter();
+    if host_is_trusted(host, allowlist) {
+        answers.collect()
+    } else {
+        answers
+            .filter(|address| is_public_ip(address.ip()))
+            .collect()
     }
 }
+
+/// Whether `host` is named in `allowlist`, comparing the normalised forms both sides
+/// were reduced to.
+fn host_is_trusted(host: &str, allowlist: &HashSet<String>) -> bool {
+    allowlist.contains(normalise_host(host).as_str())
+}
+
+/// The operator allowlist, parsed on first use.
+fn trusted_hosts() -> &'static HashSet<String> {
+    TRUSTED_HOSTS.get_or_init(|| match std::env::var(ALLOW_PRIVATE_HOSTS_ENV) {
+        Ok(raw) => parse_trusted_hosts(&raw),
+        Err(_) => HashSet::new(),
+    })
+}
+
+/// Parse the comma-separated allowlist, dropping blank entries.
+fn parse_trusted_hosts(raw: &str) -> HashSet<String> {
+    raw.split(',')
+        .map(normalise_host)
+        .filter(|host| !host.is_empty())
+        .collect()
+}
+
+/// Reduce a host name to the form allowlist entries and lookups compare in: trimmed,
+/// lower-cased, and without the root label's trailing dot.
+fn normalise_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests;
