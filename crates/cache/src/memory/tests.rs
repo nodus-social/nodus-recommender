@@ -179,3 +179,78 @@ async fn cache_json_helpers_use_the_byte_methods() -> Result<(), CacheError> {
     assert!(cache.get_at("feed:1:next", Instant::now())?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn cache_evicts_the_oldest_entry_at_capacity() -> Result<(), CacheError> {
+    let cache = InMemoryCache::with_capacity(2);
+    let start = Instant::now();
+    let ttl = Duration::from_secs(60);
+
+    cache.set_at("og:a", b"a", ttl, start)?;
+    cache.set_at("og:b", b"b", ttl, start + Duration::from_secs(1))?;
+    // A third distinct key must displace the oldest, not grow the map.
+    cache.set_at("og:c", b"c", ttl, start + Duration::from_secs(2))?;
+
+    let now = start + Duration::from_secs(2);
+    assert!(cache.get_at("og:a", now)?.is_none());
+    assert_eq!(cache.get_at("og:b", now)?, Some(b"b".to_vec()));
+    assert_eq!(cache.get_at("og:c", now)?, Some(b"c".to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_sweeps_expired_entries_before_evicting_a_live_one() -> Result<(), CacheError> {
+    let cache = InMemoryCache::with_capacity(2);
+    let start = Instant::now();
+    let long_ttl = Duration::from_secs(60);
+    let short_ttl = Duration::from_secs(1);
+
+    // The live entry is the older insertion; the stale one expires later.
+    cache.set_at("og:live", b"live", long_ttl, start)?;
+    cache.set_at(
+        "og:stale",
+        b"stale",
+        short_ttl,
+        start + Duration::from_secs(1),
+    )?;
+
+    // Writing a new key at t+3 must sweep the stale entry rather than evict the
+    // live one for being the oldest insertion.
+    let later = start + Duration::from_secs(3);
+    cache.set_at("og:new", b"new", long_ttl, later)?;
+
+    assert_eq!(cache.get_at("og:live", later)?, Some(b"live".to_vec()));
+    assert!(cache.get_at("og:stale", later)?.is_none());
+    assert_eq!(cache.get_at("og:new", later)?, Some(b"new".to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_rewriting_a_key_makes_it_the_newest_entry() -> Result<(), CacheError> {
+    let cache = InMemoryCache::with_capacity(2);
+    let start = Instant::now();
+    let ttl = Duration::from_secs(60);
+
+    cache.set_at("og:a", b"first", ttl, start)?;
+    cache.set_at("og:b", b"b", ttl, start + Duration::from_secs(1))?;
+    // Updating an existing key replaces it in place and refreshes its age.
+    cache.set_at("og:a", b"updated", ttl, start + Duration::from_secs(2))?;
+    cache.set_at("og:c", b"c", ttl, start + Duration::from_secs(3))?;
+
+    let now = start + Duration::from_secs(3);
+    assert_eq!(cache.get_at("og:a", now)?, Some(b"updated".to_vec()));
+    assert!(cache.get_at("og:b", now)?.is_none());
+    assert_eq!(cache.get_at("og:c", now)?, Some(b"c".to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_with_zero_capacity_stores_nothing() -> Result<(), CacheError> {
+    let cache = InMemoryCache::with_capacity(0);
+    let now = Instant::now();
+
+    cache.set_at("og:a", b"a", Duration::from_secs(60), now)?;
+
+    assert!(cache.get_at("og:a", now)?.is_none());
+    Ok(())
+}

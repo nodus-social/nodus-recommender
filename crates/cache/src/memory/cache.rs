@@ -10,14 +10,30 @@ use crate::cache::{Cache, CacheError};
 
 use super::poisoned;
 
-/// In-process byte cache with TTLs.
+/// Most entries an [`InMemoryCache`] holds before the oldest is evicted.
+///
+/// Matches the default verified-token capacity: large enough that a busy replica
+/// keeps its working set, small enough that unique keys from an unauthenticated
+/// route cannot grow the map until the process runs out of memory.
+const DEFAULT_CAPACITY: usize = 10_000;
+
+/// In-process byte cache with TTLs and a capacity bound.
 ///
 /// Unlike the budget and the lock this is a pure convenience: a single replica
 /// could keep these bytes in a field, and nothing here is larger than the feed
-/// and token payloads the service already handles.
-#[derive(Debug, Default)]
+/// and token payloads the service already handles. Writes sweep expired entries
+/// and evict the oldest live one at capacity, so a caller that writes unique keys
+/// — a shared-link scan, say — cannot make the map grow without bound.
+#[derive(Debug)]
 pub struct InMemoryCache {
+    capacity: usize,
     entries: Mutex<HashMap<String, Entry>>,
+}
+
+impl Default for InMemoryCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +41,8 @@ struct Entry {
     value: Vec<u8>,
     /// `None` when the TTL overflowed an `Instant`; such an entry never expires.
     expires_at: Option<Instant>,
+    /// When the entry was last written, used to pick an eviction victim.
+    inserted_at: Instant,
 }
 
 impl Entry {
@@ -34,10 +52,21 @@ impl Entry {
 }
 
 impl InMemoryCache {
-    /// Create an empty cache.
+    /// Create an empty cache bounded by [`DEFAULT_CAPACITY`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(DEFAULT_CAPACITY)
+    }
+
+    /// Create an empty cache holding at most `capacity` live entries.
+    ///
+    /// A capacity of zero stores nothing; every write is a no-op.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Mutex::new(HashMap::new()),
+        }
     }
 
     fn table(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Entry>>, CacheError> {
@@ -63,6 +92,9 @@ impl InMemoryCache {
 
     /// Write `value` under `key` until `now + ttl`.
     ///
+    /// Expired entries are swept first; if the cache is still at capacity and
+    /// `key` is new, the entry written longest ago is evicted to make room.
+    ///
     /// # Errors
     /// Returns [`CacheError::Unavailable`] if the cache map is poisoned.
     pub fn set_at(
@@ -72,12 +104,26 @@ impl InMemoryCache {
         ttl: Duration,
         now: Instant,
     ) -> Result<(), CacheError> {
+        if self.capacity == 0 {
+            return Ok(());
+        }
         let mut entries = self.table()?;
+        entries.retain(|_, entry| entry.is_live(now));
+        if entries.len() >= self.capacity && !entries.contains_key(key) {
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                entries.remove(&oldest);
+            }
+        }
         entries.insert(
             key.to_owned(),
             Entry {
                 value: value.to_vec(),
                 expires_at: now.checked_add(ttl),
+                inserted_at: now,
             },
         );
         Ok(())

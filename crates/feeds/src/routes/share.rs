@@ -13,8 +13,9 @@ use crate::host::is_plausible_host;
 use crate::og;
 use crate::state::AppState;
 
-/// Longest status id worth accepting. Snowflakes are 18–20 digits; the bound exists
-/// so a stranger cannot make us fetch an arbitrary path on someone else's server.
+/// Longest status id worth accepting. Mastodon prints 18–20 digit snowflakes, Nodus
+/// prints ULIDs and Misskey prints shorter alphanumerics; the bound exists so a
+/// stranger cannot make us fetch an arbitrary path on someone else's server.
 const MAX_ID_LENGTH: usize = 64;
 
 /// How long a rendered page may be cached by an intermediary.
@@ -72,10 +73,15 @@ fn app_url(state: &AppState) -> String {
 }
 
 /// A status id we are willing to interpolate into a URL.
+///
+/// Numeric snowflakes, Nodus ULIDs and Misskey alphanumeric ids all pass; only
+/// characters that could change the URL's path, query or fragment are refused.
 fn plausible_id(status_id: &str) -> bool {
     !status_id.is_empty()
         && status_id.len() <= MAX_ID_LENGTH
-        && status_id.chars().all(|ch| ch.is_ascii_digit())
+        && status_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
 fn html(status: StatusCode, body: String, max_age: u32) -> Response {
@@ -137,11 +143,28 @@ mod tests {
     }
 
     #[test]
-    fn only_digits_are_a_status_id() {
+    fn numeric_ulid_and_misskey_status_ids_are_accepted() {
+        // Mastodon snowflake.
         assert!(plausible_id("113456789012345678"));
-        assert!(!plausible_id("1/../etc"));
-        assert!(!plausible_id("../1"));
-        assert!(!plausible_id(""));
+        // Nodus ULID.
+        assert!(plausible_id("01J9Z6Y8WQ3M2V7T4R5X6B8N0C"));
+        // Misskey ids, including the `-` and `_` its alphabet allows.
+        assert!(plausible_id("9a1b2c3d4e5f"));
+        assert!(plausible_id("9a1b-2c3d_4e5f"));
+        assert!(plausible_id(&"a".repeat(MAX_ID_LENGTH)));
+        assert!(!plausible_id(&"a".repeat(MAX_ID_LENGTH + 1)));
+        for rejected in [
+            "1/../etc",
+            "../1",
+            "",
+            "1?x=1",
+            "1#fragment",
+            "1 2",
+            "1%2F",
+            "1\n",
+        ] {
+            assert!(!plausible_id(rejected), "{rejected}");
+        }
     }
 
     #[test]
