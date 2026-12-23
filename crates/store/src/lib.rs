@@ -86,6 +86,29 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// The engine's `account` and `status` are its own mirrors, not the host's rows.
 pub const ENGINE_SCHEMA: &str = "feeds";
 
+/// Postgres truncates identifiers at `NAMEDATALEN - 1` bytes; a longer schema name
+/// would silently resolve to a different schema than the one we validated.
+const MAX_SCHEMA_NAME_BYTES: usize = 63;
+
+/// Reject schema names that cannot be safely quoted as a single Postgres identifier.
+///
+/// An empty name would otherwise pass `all(...)` and produce a malformed `search_path`,
+/// and interpolation is only sound once quotes, whitespace and statement separators
+/// are impossible.
+fn validate_schema(schema: &str) -> Result<(), sqlx::Error> {
+    let mut letters = schema.chars();
+    let starts_well = letters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
+    let rest_well = letters.all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
+    if !starts_well || !rest_well || schema.len() > MAX_SCHEMA_NAME_BYTES {
+        return Err(sqlx::Error::Configuration(
+            format!("{schema:?} is not a schema name").into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A pool and a schema ready for engine work, with every connection resolving the
 /// engine's tables first.
 ///
@@ -94,19 +117,24 @@ pub const ENGINE_SCHEMA: &str = "feeds";
 ///
 /// # Errors
 ///
-/// Returns a [`sqlx::Error`] if the pool cannot connect or the migrations fail.
+/// Returns a [`sqlx::Error`] if `schema` is not a valid identifier, the pool cannot
+/// connect, or the migrations fail.
 pub async fn engine_pool(
     database_url: &str,
     max_connections: u32,
     schema: &str,
 ) -> Result<PgPool, sqlx::Error> {
-    let statement = format!("SET search_path TO \"{schema}\", public");
+    validate_schema(schema)?;
+    let search_path = format!("\"{schema}\", public");
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
         .after_connect(move |connection, _meta| {
-            let statement = statement.clone();
+            let search_path = search_path.clone();
             Box::pin(async move {
-                sqlx::query(&statement).execute(connection).await?;
+                sqlx::query_scalar::<_, String>("SELECT set_config('search_path', $1, false)")
+                    .bind(search_path)
+                    .fetch_one(connection)
+                    .await?;
                 Ok(())
             })
         })
@@ -125,19 +153,44 @@ pub async fn engine_pool(
 ///
 /// # Errors
 ///
-/// Returns a [`sqlx::Error`] if the schema cannot be created, the search path cannot be set
-/// on the connection, or a migration statement fails.
+/// Returns a [`sqlx::Error`] if `schema` is not a valid identifier, the schema cannot
+/// be created, the search path cannot be read or set on the connection, or a migration
+/// statement fails.
 pub async fn migrate_into(pool: &PgPool, schema: &str) -> Result<(), sqlx::Error> {
-    if !schema
-        .chars()
-        .all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
-    {
-        return Err(sqlx::Error::Configuration(
-            format!("{schema:?} is not a schema name").into(),
-        ));
-    }
-
+    validate_schema(schema)?;
     let mut connection = pool.acquire().await?;
+    let previous_search_path: String = sqlx::query_scalar("SHOW search_path")
+        .fetch_one(&mut *connection)
+        .await?;
+    let migrated = migrate_on_connection(&mut connection, schema).await;
+    let restored = sqlx::query_scalar::<_, String>("SELECT set_config('search_path', $1, false)")
+        .bind(&previous_search_path)
+        .fetch_one(&mut *connection)
+        .await;
+    if let Err(error) = restored {
+        // A connection whose search_path we could not reset must not go back to a host
+        // pool: every later query on it would resolve unqualified host tables in the
+        // engine schema instead. Discarding it keeps the host's queries on its own rows.
+        connection.close_on_drop();
+        tracing::warn!(
+            %error,
+            "discarding connection whose search_path could not be restored"
+        );
+        if migrated.is_ok() {
+            return Err(error);
+        }
+    }
+    migrated
+}
+
+/// Create the engine schema and extensions, then apply the migrations on `connection`.
+///
+/// The caller restores `search_path` on every exit path; this helper only changes it
+/// after the extensions required by migration `0001` are installed in `public`.
+async fn migrate_on_connection(
+    connection: &mut sqlx::postgres::PgConnection,
+    schema: &str,
+) -> Result<(), sqlx::Error> {
     // Two services starting at once both create the schema: `IF NOT EXISTS` is not atomic
     // against a concurrent creator, so the loser of the race gets a unique violation on
     // `pg_namespace` and continues.
@@ -152,8 +205,21 @@ pub async fn migrate_into(pool: &PgPool, schema: &str) -> Result<(), sqlx::Error
             return Err(error);
         }
     }
-    sqlx::query(&format!("SET search_path TO \"{schema}\", public"))
+
+    // Migration `0001` is append-only and spells `CREATE EXTENSION` without a schema,
+    // so it follows `search_path`. Install the extensions in `public` first — before
+    // switching `search_path` — so that on a fresh shared database they land where the
+    // host's own migrations look for them, and `0001`'s `IF NOT EXISTS` becomes a no-op.
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS citext SCHEMA public")
         .execute(&mut *connection)
+        .await?;
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
+        .execute(&mut *connection)
+        .await?;
+
+    sqlx::query_scalar::<_, String>("SELECT set_config('search_path', $1, false)")
+        .bind(format!("\"{schema}\", public"))
+        .fetch_one(&mut *connection)
         .await?;
     sqlx::migrate!("./migrations")
         .run(&mut *connection)
