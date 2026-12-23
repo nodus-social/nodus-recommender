@@ -29,7 +29,11 @@ WORKDIR /src
 COPY sdk/ ./sdk/
 COPY recommender/ ./recommender/
 
-RUN cargo build --release --locked \
+# No `--locked`: the SDK is checked out from `main` and floats, so Cargo resolves the
+# graph (and updates `Cargo.lock` if needed) inside this image layer rather than failing
+# when the lockfile names an SDK revision `main` no longer matches. This matches the
+# backend and web standalone Dockerfiles.
+RUN cargo build --release \
         --manifest-path recommender/Cargo.toml \
         -p nodus-feeds-server -p nodus-calculator-server \
     && strip recommender/target/release/nodus-feeds \

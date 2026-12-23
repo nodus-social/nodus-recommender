@@ -136,9 +136,11 @@ context. Manifests for Kubernetes live in `recommender/deploy/k8s` (kustomize) w
 `deploy/README.md` explaining what is deliberately absent — Redis, Postgres and ingress
 are deployment-specific.
 
-CI (`.github/workflows/docker.yml`) builds this image on every pull request and publishes
-it to `ghcr.io/nodus-social/nodus-recommender` on pushes to `main` and `v*` tags; a pull
-request builds without pushing.
+CI (`.github/workflows/docker.yml`) builds this image on every pull request, but only
+publishes to `ghcr.io/nodus-social/nodus-recommender` from `main` or a `v*` tag: a push to
+either, or a `workflow_dispatch` run on one. A pull request, or a `workflow_dispatch` run
+from any other ref, builds without pushing. A `v*` tag publishes both its literal ref and
+its semver tags; `latest` moves only on `main`.
 
 ## Deployment topology
 

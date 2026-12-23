@@ -1,7 +1,8 @@
 # Builds the recommender image (Dockerfile, one image with two roles) and
 # publishes it to GHCR. Pull requests build the image but do not log in or
-# push; only pushes to main and v* tags (and dispatched runs on those refs)
-# publish.
+# push; login and push are gated on `main` and `v*` tag refs, so a
+# workflow_dispatch from any other branch builds only. Pushes to main and v*
+# tags, and dispatched runs on those refs, publish.
 #
 # The build context is the superproject: the service depends on the SDK by
 # path (`../sdk/crates/...`), so the two checkouts below are laid out exactly
@@ -24,6 +25,7 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   image:
@@ -39,6 +41,9 @@ jobs:
           path: recommender
           fetch-depth: 1
 
+      # The SDK floats at `main`; the build resolves it inside the image
+      # layer (the Dockerfile omits `--locked`), matching the backend and web
+      # standalone images rather than pinning a lockfile revision here.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: nodus-social/nodus-sdk
@@ -49,7 +54,9 @@ jobs:
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        if: github.event_name != 'pull_request'
+        if: >-
+          github.ref == 'refs/heads/main' ||
+          startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -61,6 +68,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
+            type=ref,event=tag
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -71,8 +79,11 @@ jobs:
         with:
           context: .
           file: recommender/Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          platforms: linux/amd64
+          push: >-
+            ${{ github.ref == 'refs/heads/main' ||
+            startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=recommender
+          cache-to: type=gha,mode=max,scope=recommender

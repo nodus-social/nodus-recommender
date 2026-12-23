@@ -31,7 +31,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: feeds
-          image: ghcr.io/luxuride/nodus-recommender:latest
+          image: ghcr.io/nodus-social/nodus-recommender:latest
           imagePullPolicy: IfNotPresent
           env:
             - name: BINARY

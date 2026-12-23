@@ -8,5 +8,5 @@ resources:
   - feeds.yaml
   - calculator.yaml
 images:
-  - name: ghcr.io/luxuride/nodus-recommender
+  - name: ghcr.io/nodus-social/nodus-recommender
     newTag: latest
