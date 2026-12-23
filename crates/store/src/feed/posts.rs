@@ -507,15 +507,26 @@ pub async fn recent_candidates(
     .await
 }
 
-/// Posts from accounts two to four follows away.
+/// How many of the reader's follows seed the exploration walk.
+pub const EXPLORATION_SEED_LIMIT: i64 = 100;
+
+/// How many followees one seed may contribute to the second hop.
+pub const EXPLORATION_FANOUT_PER_SEED: i64 = 20;
+
+/// How many distinct second-hop accounts survive before their statuses are read.
+pub const EXPLORATION_ACCOUNT_LIMIT: i64 = 200;
+
+/// Posts from accounts two follows away.
 ///
 /// This is the exploration rung. Affinity only knows people the user's neighbourhood
 /// already agreed on; a friend of a friend is where a new interest comes from. The
-/// graph is walked from the accounts the user follows, and the first (shortest) path
-/// decides the weight: a two-hop account is a stronger guess than a four-hop one.
+/// walk is deliberately bounded to two hops — `EXPLORATION_SEED_LIMIT` seeds, at most
+/// `EXPLORATION_FANOUT_PER_SEED` followees per seed, and `EXPLORATION_ACCOUNT_LIMIT`
+/// distinct second-hop accounts — because a recursive walk to four hops expands as
+/// O(d^4) and cannot run synchronously inside a feed request.
 #[expect(
     clippy::too_many_lines,
-    reason = "the recursive walk and its filters read better as one query"
+    reason = "the bounded two-hop walk and its filters read better as one query"
 )]
 pub async fn exploration_candidates(
     pool: &PgPool,
@@ -524,7 +535,7 @@ pub async fn exploration_candidates(
 ) -> Result<Vec<PostCandidate>, sqlx::Error> {
     sqlx::query_as::<_, PostCandidate>(
         r"
-        WITH RECURSIVE me AS (
+        WITH me AS (
             SELECT a.id AS account_id
             FROM app_user u
             JOIN account a
@@ -532,36 +543,48 @@ pub async fn exploration_candidates(
              AND a.remote_id = u.instance_account_id
             WHERE u.id = $1
         ),
-        seed(account_id) AS (
-            SELECT fe.followee_id
-            FROM me
-            JOIN follow_edge fe ON fe.follower_id = me.account_id
-            UNION
-            SELECT pe.target_account_id
-            FROM me
-            JOIN profile_edge pe ON pe.account_id = me.account_id AND pe.kind = 'follow'
-        ),
-        reach(account_id, depth) AS (
-            SELECT account_id, 1 FROM seed
-            UNION
-            SELECT next.account_id, reach.depth + 1
-            FROM reach
-            JOIN LATERAL (
+        seed AS (
+            SELECT peer.account_id
+            FROM (
                 SELECT fe.followee_id AS account_id
-                FROM follow_edge fe
-                WHERE fe.follower_id = reach.account_id
+                FROM me
+                JOIN follow_edge fe ON fe.follower_id = me.account_id
                 UNION
-                SELECT pe.target_account_id
-                FROM profile_edge pe
-                WHERE pe.account_id = reach.account_id AND pe.kind = 'follow'
-            ) next ON true
-            WHERE reach.depth < 4
+                SELECT pe.target_account_id AS account_id
+                FROM me
+                JOIN profile_edge pe
+                  ON pe.account_id = me.account_id
+                 AND pe.kind = 'follow'
+            ) peer
+            JOIN account a ON a.id = peer.account_id
+            ORDER BY a.followers_count DESC, peer.account_id
+            LIMIT $4
         ),
         hop AS (
-            SELECT account_id, min(depth) AS depth
-            FROM reach
-            WHERE depth BETWEEN 2 AND 4
-            GROUP BY account_id
+            SELECT candidate.account_id, 2 AS depth
+            FROM (
+                SELECT peer.account_id
+                FROM seed
+                JOIN LATERAL (
+                    SELECT next.account_id
+                    FROM (
+                        SELECT fe.followee_id AS account_id
+                        FROM follow_edge fe
+                        WHERE fe.follower_id = seed.account_id
+                        UNION
+                        SELECT pe.target_account_id AS account_id
+                        FROM profile_edge pe
+                        WHERE pe.account_id = seed.account_id
+                          AND pe.kind = 'follow'
+                    ) next
+                    ORDER BY next.account_id
+                    LIMIT $5
+                ) peer ON true
+                GROUP BY peer.account_id
+            ) candidate
+            JOIN account a ON a.id = candidate.account_id
+            ORDER BY a.followers_count DESC, candidate.account_id
+            LIMIT $6
         )
         SELECT
             s.id AS status_id, s.remote_id AS status_remote_id,
@@ -624,6 +647,9 @@ pub async fn exploration_candidates(
     .bind(user_id)
     .bind(limit)
     .bind(14_i32)
+    .bind(EXPLORATION_SEED_LIMIT)
+    .bind(EXPLORATION_FANOUT_PER_SEED)
+    .bind(EXPLORATION_ACCOUNT_LIMIT)
     .fetch_all(pool)
     .await
 }
@@ -633,6 +659,8 @@ pub async fn exploration_candidates(
 /// Engagement per hour rather than raw engagement: a post with a hundred favourites
 /// from last month is not trending, it is history. The affinity is neutral because
 /// this rung is evidence about the post, not about the reader's neighbourhood.
+/// Future-skewed federation timestamps clamp elapsed time to zero so the denominator
+/// never reaches zero.
 pub async fn trending_candidates(
     pool: &PgPool,
     user_id: Uuid,
@@ -699,7 +727,7 @@ pub async fn trending_candidates(
           )
         ORDER BY
             (s.favourites_count + 2 * s.reblogs_count)::double precision
-                / (extract(epoch FROM now() - s.created_at) / 3600.0 + 2.0) DESC,
+                / (GREATEST(0.0, extract(epoch FROM now() - s.created_at)) / 3600.0 + 2.0) DESC,
             s.created_at DESC
         LIMIT $2
         ",
