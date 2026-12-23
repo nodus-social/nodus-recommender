@@ -82,6 +82,7 @@ impl Handler for Retain {
                 jobs = report.jobs,
                 batches = report.batches,
                 users = report.users,
+                authorizations = report.authorizations,
                 "retention pass finished"
             );
             Ok(())

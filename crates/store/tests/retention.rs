@@ -17,6 +17,8 @@ async fn retain_batch_enforces_post_days_on_existing_statuses(pool: PgPool) {
             acct: "alice".to_owned(),
             display_name: None,
             followers_count: 10,
+            following_count: 0,
+            last_status_at: None,
             bot: false,
             locked: false,
             discoverable: None,
@@ -63,6 +65,38 @@ async fn retain_batch_enforces_post_days_on_existing_statuses(pool: PgPool) {
             .await
             .expect("remaining");
     assert_eq!(remaining, vec!["2"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn retain_batch_prunes_expired_sync_authorizations(pool: PgPool) {
+    let host = "auth.example";
+    users::ensure_instance(&pool, host).await.expect("instance");
+    let user = users::upsert(&pool, host, "1", "alice")
+        .await
+        .expect("user");
+
+    sqlx::query(
+        "INSERT INTO sync_authorization (state, user_id, instance_host, expires_at) \
+         VALUES \
+             ('expired', $1, $2, now() - interval '1 minute'), \
+             ('live', $1, $2, now() + interval '10 minutes')",
+    )
+    .bind(user.id)
+    .bind(host)
+    .execute(&pool)
+    .await
+    .expect("seed authorization states");
+
+    let report = retention::retain_batch(&pool, &RetentionPolicy::default(), 100)
+        .await
+        .expect("retain_batch");
+    assert_eq!(report.authorizations, 1);
+
+    let remaining: Vec<String> = sqlx::query_scalar("SELECT state FROM sync_authorization")
+        .fetch_all(&pool)
+        .await
+        .expect("remaining states");
+    assert_eq!(remaining, vec!["live"]);
 }
 
 #[sqlx::test(migrations = "./migrations")]

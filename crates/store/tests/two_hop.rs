@@ -19,6 +19,8 @@ fn account(host: &str, remote_id: i64, acct: &str, followers: i32) -> NewAccount
         acct: acct.to_owned(),
         display_name: None,
         followers_count: followers,
+        following_count: 0,
+        last_status_at: None,
         bot: false,
         locked: false,
         discoverable: None,

@@ -41,7 +41,7 @@ fn account_json(id: i64, acct: &str, followers: u32) -> serde_json::Value {
         "followers_count": followers,
         "following_count": 1,
         "statuses_count": 3,
-        "last_status_at": null,
+        "last_status_at": "2024-05-01T12:34:56Z",
     })
 }
 
@@ -139,6 +139,21 @@ async fn sync_user_walks_every_page_and_replaces_edges(pool: PgPool) {
         .expect("account two");
     assert_eq!(two.followers_count, 200);
     assert_eq!(two.display_name.as_deref(), Some("Person 2"));
+    // The ranking columns are ingested too: `following_count` gates reference
+    // coverage and `last_status_at` drives freshness.
+    let (following_count, last_status_at): (i32, Option<time::OffsetDateTime>) =
+        sqlx::query_as("SELECT following_count, last_status_at FROM account WHERE id = $1")
+            .bind(two.id)
+            .fetch_one(&pool)
+            .await
+            .expect("ranking columns");
+    assert_eq!(following_count, 1, "following_count comes from the page");
+    assert_eq!(
+        last_status_at
+            .expect("last_status_at comes from the page")
+            .unix_timestamp(),
+        1_714_566_896
+    );
 
     // A second run replaces edges rather than accumulating them: unfollowing is
     // represented by absence from the next snapshot.

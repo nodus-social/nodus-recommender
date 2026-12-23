@@ -24,6 +24,7 @@ use std::time::Duration;
 use nodus_client_core::model::{MigrationRefusal, PreferenceRefusal};
 use nodus_store::models::Job;
 
+mod account;
 mod budget;
 mod http;
 mod recompute_follow_through;

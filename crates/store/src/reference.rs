@@ -41,7 +41,7 @@ pub struct Reference {
     pub account_id: i64,
     /// How many of its follows are stored.
     pub known_follows: i64,
-    /// `known_follows / following_count`, in `0.0..=1.0`.
+    /// `known_follows / following_count`, clamped to `0.0..=1.0`.
     pub coverage: f64,
 }
 
@@ -51,13 +51,19 @@ pub struct Reference {
 /// and replies are available too, so scoring them here would double-count them at a
 /// lower fidelity. Accounts without a published `following_count` are excluded as well,
 /// because coverage is undefined and an unmeasurable neighbour is not evidence.
+///
+/// Coverage is clamped at `1.0`: the stored follow set can outgrow a stale
+/// `following_count` (an unfollowed-then-recounted claim, or a crawl from another
+/// source), and `reference_similarity` refuses a coverage above one. Clamping keeps
+/// the ratio a measure of "how much of the list we have" instead of a value the
+/// store cannot hold.
 pub async fn gated(pool: &PgPool, limit: i64) -> Result<Vec<Reference>, sqlx::Error> {
     sqlx::query_as::<_, (i64, i64, f64)>(
         r"
         SELECT a.id,
                count(f.followee_id)::bigint AS known_follows,
-               (count(f.followee_id)::float8
-                    / NULLIF(a.following_count, 0)::float8) AS coverage
+               LEAST(count(f.followee_id)::float8
+                    / NULLIF(a.following_count, 0)::float8, 1.0::float8) AS coverage
           FROM account a
           JOIN follow_edge f ON f.follower_id = a.id
          WHERE a.following_count > 0
@@ -70,8 +76,8 @@ pub async fn gated(pool: &PgPool, limit: i64) -> Result<Vec<Reference>, sqlx::Er
                )
          GROUP BY a.id, a.following_count
         HAVING count(f.followee_id) >= $1
-           AND (count(f.followee_id)::float8
-                    / NULLIF(a.following_count, 0)::float8) >= $2
+           AND LEAST(count(f.followee_id)::float8
+                    / NULLIF(a.following_count, 0)::float8, 1.0::float8) >= $2
          ORDER BY coverage DESC, count(f.followee_id) DESC, a.id
          LIMIT $3
         ",

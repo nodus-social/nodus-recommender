@@ -92,6 +92,16 @@ pub struct NewAccount {
     pub acct: String,
     pub display_name: Option<String>,
     pub followers_count: i32,
+    /// How many accounts this account follows, as the instance reports it.
+    ///
+    /// The reference coverage gate divides the stored follow count by this, so a
+    /// column left at its zero default excludes every crawled account.
+    pub following_count: i32,
+    /// When the account last posted, as the instance reported it.
+    ///
+    /// `None` means the instance did not say; the upsert then keeps the stored
+    /// timestamp instead of erasing a recency it already knows.
+    pub last_status_at: Option<OffsetDateTime>,
     pub bot: bool,
     pub locked: bool,
     pub discoverable: Option<bool>,

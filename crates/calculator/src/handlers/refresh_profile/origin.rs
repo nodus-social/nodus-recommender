@@ -9,6 +9,7 @@ use nodus_store::models::NewAccount;
 use tracing::warn;
 
 use super::{BACKOFF, JobError};
+use crate::handlers::account::{parse_last_status_at, saturating_count};
 use crate::handlers::{migration_refused, preference_refused, unsupported_capability};
 
 /// Where an account's `acct` says it lives.
@@ -81,7 +82,9 @@ pub(super) fn to_new_account(host: &str, account: &InstanceAccount) -> Option<Ne
         remote_id: remote_id.to_owned(),
         acct: account.acct.clone(),
         display_name: (!account.display_name.is_empty()).then(|| account.display_name.clone()),
-        followers_count: i32::try_from(account.followers_count).unwrap_or(i32::MAX),
+        followers_count: saturating_count(account.followers_count),
+        following_count: saturating_count(account.following_count),
+        last_status_at: parse_last_status_at(account.last_status_at.as_deref()),
         bot: account.bot,
         locked: account.locked,
         discoverable: account.discoverable,

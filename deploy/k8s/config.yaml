@@ -13,3 +13,9 @@ data:
   # allowlist of one wildcard would undo the CSP story in
   # `docs/08-privacy.md`.
   web-origins: "https://nodus.example"
+  # Shared caches, per-host request budgets and recompute locks. Both roles
+  # declare their HPA ceiling in FEEDS_REPLICAS / CALCULATOR_REPLICAS, so a
+  # missing value here makes them refuse to start instead of silently
+  # multiplying the traffic they send to every instance. Point this at the
+  # Redis that serves the cluster (`deploy/README.md`).
+  redis-url: "redis://redis.nodus.svc:6379"

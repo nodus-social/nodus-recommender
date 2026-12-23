@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use crate::models::{Account, NewAccount};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 /// Columns of [`Account`], with `citext` narrowed to `text` for sqlx.
 const ACCOUNT_COLUMNS: &str = "id, instance_host::text AS instance_host, remote_id, \
@@ -19,7 +20,8 @@ const ACCOUNT_COLUMNS: &str = "id, instance_host::text AS instance_host, remote_
 ///
 /// Returns the number of rows written. Counts are replaced, never merged: a follower
 /// count can fall, and keeping a stale maximum would inflate every popularity score
-/// derived from it.
+/// derived from it. `last_status_at` is the exception: an instance that omits it sends
+/// no new observation, so the stored timestamp is kept rather than cleared.
 ///
 /// Duplicate `(instance_host, remote_id)` entries within one batch are collapsed,
 /// keeping the latest occurrence: a second reference to the same account in one page
@@ -45,12 +47,14 @@ pub async fn upsert_many(pool: &PgPool, accounts: &[NewAccount]) -> Result<u64, 
     if retained.is_empty() {
         return Ok(0);
     }
-
     let hosts: Vec<String> = retained.iter().map(|a| a.instance_host.clone()).collect();
     let remote_ids: Vec<&str> = retained.iter().map(|a| a.remote_id.as_str()).collect();
     let accts: Vec<String> = retained.iter().map(|a| a.acct.clone()).collect();
     let names: Vec<Option<String>> = retained.iter().map(|a| a.display_name.clone()).collect();
     let followers: Vec<i32> = retained.iter().map(|a| a.followers_count).collect();
+    let following: Vec<i32> = retained.iter().map(|a| a.following_count).collect();
+    let last_statuses: Vec<Option<OffsetDateTime>> =
+        retained.iter().map(|a| a.last_status_at).collect();
     let bots: Vec<bool> = retained.iter().map(|a| a.bot).collect();
     let locked: Vec<bool> = retained.iter().map(|a| a.locked).collect();
     let discoverable: Vec<Option<bool>> = retained.iter().map(|a| a.discoverable).collect();
@@ -59,17 +63,22 @@ pub async fn upsert_many(pool: &PgPool, accounts: &[NewAccount]) -> Result<u64, 
 
     let result = sqlx::query(
         "INSERT INTO account (instance_host, remote_id, acct, display_name, \
-             followers_count, bot, locked, last_fetched_at, discoverable, indexable, noindex) \
-         SELECT host, remote_id, acct, display_name, followers_count, bot, locked, \
-                NULL, discoverable, indexable, noindex \
+             followers_count, following_count, last_status_at, bot, locked, \
+             last_fetched_at, discoverable, indexable, noindex) \
+         SELECT host, remote_id, acct, display_name, followers_count, following_count, \
+                last_status_at, bot, locked, NULL, discoverable, indexable, noindex \
          FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::int[], \
-                     $6::bool[], $7::bool[], $8::bool[], $9::bool[], $10::bool[]) \
-             AS page (host, remote_id, acct, display_name, followers_count, bot, \
-                      locked, discoverable, indexable, noindex) \
+                     $6::int[], $7::timestamptz[], $8::bool[], $9::bool[], \
+                     $10::bool[], $11::bool[], $12::bool[]) \
+             AS page (host, remote_id, acct, display_name, followers_count, \
+                      following_count, last_status_at, bot, locked, \
+                      discoverable, indexable, noindex) \
          ON CONFLICT (instance_host, remote_id) DO UPDATE SET \
              acct = EXCLUDED.acct, \
              display_name = COALESCE(EXCLUDED.display_name, account.display_name), \
              followers_count = EXCLUDED.followers_count, \
+             following_count = EXCLUDED.following_count, \
+             last_status_at = COALESCE(EXCLUDED.last_status_at, account.last_status_at), \
              bot = EXCLUDED.bot, \
              locked = EXCLUDED.locked, \
              discoverable = COALESCE(EXCLUDED.discoverable, account.discoverable), \
@@ -82,6 +91,8 @@ pub async fn upsert_many(pool: &PgPool, accounts: &[NewAccount]) -> Result<u64, 
     .bind(&accts)
     .bind(&names)
     .bind(&followers)
+    .bind(&following)
+    .bind(&last_statuses)
     .bind(&bots)
     .bind(&locked)
     .bind(&discoverable)

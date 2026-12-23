@@ -3,8 +3,8 @@
 # derived state.
 #
 # Running more than one replica is safe only because per-host request
-# budgets live in Redis. The service refuses to start with
-# CALCULATOR_REPLICAS > 1 and no REDIS_URL rather than quietly
+# budgets live in Redis. CALCULATOR_REPLICAS declares the HPA ceiling, so
+# the service refuses to start without REDIS_URL rather than quietly
 # multiplying the traffic it sends to every instance.
 apiVersion: apps/v1
 kind: Deployment
@@ -52,9 +52,14 @@ spec:
             - name: CALCULATOR_LEASE_SECONDS
               value: "600"
             - name: CALCULATOR_REPLICAS
-              value: "1"
+              value: "8"
             - name: RUST_LOG
               value: info,nodus_calculator=debug,sqlx=warn
+            - name: REDIS_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: nodus-config
+                  key: redis-url
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

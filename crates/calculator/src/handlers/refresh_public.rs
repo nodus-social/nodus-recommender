@@ -23,6 +23,7 @@ use super::budget;
 use super::refresh_account::{RefreshConfig, fetch};
 use super::token_pool::TokenPool;
 use super::{Handler, JobError};
+use crate::handlers::account::{parse_last_status_at, saturating_count};
 
 /// How many federated pages one tick reads. Three is enough to cover a missed tick on
 /// a quiet instance without turning every refresh into a crawl.
@@ -200,7 +201,9 @@ fn account_row(host: &str, account: &nodus_client_core::model::Account) -> Optio
         remote_id: remote_id.to_owned(),
         acct: account.acct.clone(),
         display_name: Some(account.display_name.clone()),
-        followers_count: i32::try_from(account.followers_count).unwrap_or(i32::MAX),
+        followers_count: saturating_count(account.followers_count),
+        following_count: saturating_count(account.following_count),
+        last_status_at: parse_last_status_at(account.last_status_at.as_deref()),
         bot: account.bot,
         locked: account.locked,
         discoverable: account.discoverable,

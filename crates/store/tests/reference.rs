@@ -14,8 +14,8 @@ use nodus_store::reference::{self, ReferenceRow};
 use nodus_store::users;
 use sqlx::PgPool;
 
-/// An account with `followers` follower count; `following_count` is set separately
-/// because it is a claim about the account, not something the upsert knows.
+/// An account with `followers` follower count; `following_count` starts at zero and
+/// is set by [`claim_following_count`] where a test needs a claim to gate against.
 fn account(host: &str, remote_id: i64, acct: &str, followers: i32) -> NewAccount {
     NewAccount {
         instance_host: host.to_owned(),
@@ -23,6 +23,8 @@ fn account(host: &str, remote_id: i64, acct: &str, followers: i32) -> NewAccount
         acct: acct.to_owned(),
         display_name: None,
         followers_count: followers,
+        following_count: 0,
+        last_status_at: None,
         bot: false,
         locked: false,
         discoverable: None,
@@ -110,6 +112,49 @@ async fn keeps_only_accounts_whose_follows_are_covered(pool: PgPool) {
         "{}",
         gated[0].coverage
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn coverage_is_clamped_when_stored_follows_outgrow_the_claim(pool: PgPool) {
+    users::ensure_instance(&pool, "home.test").await.unwrap();
+    users::ensure_instance(&pool, "remote.test").await.unwrap();
+    let user = users::upsert(&pool, "home.test", "1", "me")
+        .await
+        .unwrap()
+        .id;
+    accounts::upsert_many(&pool, &[account("remote.test", 1, "outgrown", 100)])
+        .await
+        .unwrap();
+
+    // 90 follows stored against a stale claim of 40: the raw ratio is 2.25, which
+    // `reference_similarity_coverage_range` refuses. Clamping keeps the neighbour and
+    // stores a coverage the schema accepts.
+    give_follows(&pool, 1, 90).await;
+    claim_following_count(&pool, 1, 40).await;
+
+    let gated = reference::gated(&pool, reference::MAX_REFERENCES)
+        .await
+        .unwrap();
+    assert_eq!(gated.len(), 1, "the outgrown account still qualifies");
+    assert_eq!(
+        gated[0].coverage, 1.0,
+        "coverage is clamped at full coverage"
+    );
+
+    reference::replace_for_user(
+        &pool,
+        user,
+        &[ReferenceRow {
+            user_id: user,
+            account_id: gated[0].account_id,
+            similarity: 0.9,
+            co_follow: 0.9,
+            coverage: 1.0,
+        }],
+    )
+    .await
+    .expect("the clamped coverage satisfies the table's CHECK constraint");
+    assert_eq!(reference::for_user(&pool, user).await.unwrap().len(), 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]

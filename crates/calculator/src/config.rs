@@ -8,6 +8,13 @@
 
 use std::time::Duration;
 
+/// Minimum lease the worker accepts.
+///
+/// The lease reaper ticks at a third of the lease; anything shorter than three
+/// seconds truncates that period to zero, and `tokio::time::interval` panics on a
+/// zero period.
+pub const MIN_LEASE: Duration = Duration::from_secs(3);
+
 /// How the calculator runs.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -100,14 +107,20 @@ impl Config {
                 "CALCULATOR_BATCH_SIZE must be between 1 and 100",
             ));
         }
+        if self.lease < MIN_LEASE {
+            return Err(ConfigError::Inconsistent(
+                "CALCULATOR_LEASE_SECONDS must be at least 3: the lease reaper ticks at a \
+                 third of the lease",
+            ));
+        }
         if !(0.0 < self.budget_fraction && self.budget_fraction <= 1.0) {
             return Err(ConfigError::Inconsistent(
                 "SYNC_BUDGET_FRACTION must be in (0.0, 1.0]",
             ));
         }
-        if self.max_rps_per_host <= 0.0 {
+        if !(self.max_rps_per_host.is_finite() && self.max_rps_per_host > 0.0) {
             return Err(ConfigError::Inconsistent(
-                "SYNC_MAX_RPS_PER_HOST must be positive",
+                "SYNC_MAX_RPS_PER_HOST must be a finite positive number",
             ));
         }
         Ok(())
@@ -206,5 +219,53 @@ mod tests {
             ..base()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn a_nan_rate_ceiling_is_refused() {
+        // `NaN <= 0.0` is false, so the old check let it through and every budget
+        // computation downstream produced NaN.
+        let config = Config {
+            max_rps_per_host: f64::NAN,
+            ..base()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn an_infinite_rate_ceiling_is_refused() {
+        let config = Config {
+            max_rps_per_host: f64::INFINITY,
+            ..base()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn a_zero_lease_is_refused() {
+        // A zero lease makes the reaper's `interval(lease / 3)` panic on construction.
+        let config = Config {
+            lease: Duration::ZERO,
+            ..base()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn a_lease_shorter_than_one_reaper_tick_is_refused() {
+        let config = Config {
+            lease: Duration::from_secs(2),
+            ..base()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn the_shortest_lease_still_gives_the_reaper_a_whole_second() {
+        let config = Config {
+            lease: super::MIN_LEASE,
+            ..base()
+        };
+        assert!(config.validate().is_ok());
     }
 }

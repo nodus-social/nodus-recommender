@@ -202,6 +202,8 @@ async fn ensure_account(
             acct: acct.to_owned(),
             display_name: None,
             followers_count: 0,
+            following_count: 0,
+            last_status_at: None,
             bot: false,
             locked: false,
             discoverable: None,

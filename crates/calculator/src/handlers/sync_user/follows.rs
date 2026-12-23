@@ -17,6 +17,7 @@ use tracing::warn;
 
 use super::accounts::{Subject, optional_text};
 use super::{JobError, SyncUser, database};
+use crate::handlers::account::{parse_last_status_at, saturating_count};
 use crate::handlers::token_pool::Token;
 pub(super) use crate::handlers::token_pool::{AttemptError, Retired};
 use crate::handlers::{migration_refused, preference_refused, unsupported_capability};
@@ -70,7 +71,9 @@ impl SyncUser {
                         remote_id: account.id.trim().to_owned(),
                         acct: account.acct.clone(),
                         display_name: optional_text(&account.display_name),
-                        followers_count: i32::try_from(account.followers_count).unwrap_or(i32::MAX),
+                        followers_count: saturating_count(account.followers_count),
+                        following_count: saturating_count(account.following_count),
+                        last_status_at: parse_last_status_at(account.last_status_at.as_deref()),
                         bot: account.bot,
                         locked: account.locked,
                         discoverable: account.discoverable,

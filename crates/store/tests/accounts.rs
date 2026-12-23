@@ -1,9 +1,15 @@
-//! Integration tests for [`nodus_store::accounts`].
+//! Integration tests for [`nodus_store::accounts`]: batch deduplication and ranking columns.
+//!
+//! `following_count` is what the reference coverage gate divides by and
+//! `last_status_at` is what freshness reads, so both must survive the batch upsert
+//! instead of staying at their column defaults.
 
 use nodus_store::accounts;
 use nodus_store::models::NewAccount;
 use nodus_store::users;
 use sqlx::PgPool;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 fn new_account(host: &str, remote_id: &str, acct: &str, followers_count: i32) -> NewAccount {
     NewAccount {
@@ -12,12 +18,29 @@ fn new_account(host: &str, remote_id: &str, acct: &str, followers_count: i32) ->
         acct: acct.to_owned(),
         display_name: None,
         followers_count,
+        following_count: 0,
+        last_status_at: None,
         bot: false,
         locked: false,
         discoverable: None,
         indexable: None,
         noindex: None,
     }
+}
+
+fn account(host: &str, remote_id: &str, acct: &str) -> NewAccount {
+    new_account(host, remote_id, acct, 10)
+}
+
+async fn stored(pool: &PgPool, remote_id: &str) -> (i32, Option<OffsetDateTime>) {
+    sqlx::query_as(
+        "SELECT following_count, last_status_at FROM account \
+         WHERE instance_host = 'remote.test' AND remote_id = $1",
+    )
+    .bind(remote_id)
+    .fetch_one(pool)
+    .await
+    .expect("account row")
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -74,4 +97,59 @@ async fn upsert_many_deduplicates_case_variant_hosts_in_same_batch(pool: PgPool)
         .expect("read account")
         .expect("account row");
     assert_eq!(account.followers_count, 7);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn upsert_many_writes_following_count_and_last_status_at(pool: PgPool) {
+    users::ensure_instance(&pool, "remote.test").await.unwrap();
+    let posted_at = OffsetDateTime::parse("2024-05-01T12:34:56Z", &Rfc3339).unwrap();
+
+    accounts::upsert_many(
+        &pool,
+        &[NewAccount {
+            following_count: 42,
+            last_status_at: Some(posted_at),
+            ..account("remote.test", "1", "alice")
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (following, last_status_at) = stored(&pool, "1").await;
+    assert_eq!(following, 42);
+    assert_eq!(last_status_at, Some(posted_at));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_later_upsert_without_a_timestamp_keeps_the_known_one(pool: PgPool) {
+    users::ensure_instance(&pool, "remote.test").await.unwrap();
+    let posted_at = OffsetDateTime::parse("2024-05-01T12:34:56Z", &Rfc3339).unwrap();
+
+    accounts::upsert_many(
+        &pool,
+        &[NewAccount {
+            following_count: 42,
+            last_status_at: Some(posted_at),
+            ..account("remote.test", "1", "alice")
+        }],
+    )
+    .await
+    .unwrap();
+
+    // Counts are replaced (a following count can fall), while an instance that omits
+    // `last_status_at` is sending no observation rather than "never posted".
+    accounts::upsert_many(
+        &pool,
+        &[NewAccount {
+            following_count: 7,
+            last_status_at: None,
+            ..account("remote.test", "1", "alice")
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (following, last_status_at) = stored(&pool, "1").await;
+    assert_eq!(following, 7);
+    assert_eq!(last_status_at, Some(posted_at));
 }

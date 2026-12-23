@@ -40,9 +40,12 @@ kubectl -n nodus create secret generic nodus-secrets \
 
 ## What the manifests deliberately do not include
 
-- **Redis.** The M1 calculator runs one replica with in-process budgets, which is
-  correct for one replica. Set `REDIS_URL` and raise `CALCULATOR_REPLICAS` together, or
-  the service refuses to start — see `docs/02-architecture.md` § The seam.
+- **Redis.** The manifests assume a Redis at `redis.nodus.svc:6379`, wired through
+  the `redis-url` key in `config.yaml`, because both roles declare their HPA ceiling
+  in `FEEDS_REPLICAS` / `CALCULATOR_REPLICAS` and refuse to start above one replica
+  without shared caches and per-host budgets. Point `redis-url` at your own endpoint;
+  for a single-replica install, lower both declarations and the HPA ceilings to 1 to
+  use the in-process fallbacks — see `docs/02-architecture.md` § The seam.
 - **Postgres.** A production deployment runs a managed or operator-managed primary with
   a replica; the manifests assume `postgres.nodus.svc` exists and do not create it.
 - **Ingress.** The API is plain HTTP on port 80 inside the cluster; TLS termination and

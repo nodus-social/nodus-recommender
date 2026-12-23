@@ -35,6 +35,8 @@ async fn seed_author(pool: &PgPool, host: &str) -> i64 {
             acct: "alice".to_owned(),
             display_name: Some("Alice".to_owned()),
             followers_count: 10,
+            following_count: 0,
+            last_status_at: None,
             bot: false,
             locked: false,
             discoverable: None,

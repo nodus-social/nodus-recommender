@@ -41,16 +41,15 @@ spec:
             - name: FEEDS_DB_MAX_CONNECTIONS
               value: "10"
             # Multi-replica deployments must share verified-token caches via Redis;
-            # declaring FEEDS_REPLICAS > 1 ensures Config::validate() refuses startup
-            # if REDIS_URL is missing.
+            # declaring the HPA ceiling here ensures Config::validate() refuses
+            # startup if REDIS_URL is missing at any scale the HPA may reach.
             - name: FEEDS_REPLICAS
-              value: "2"
+              value: "20"
             - name: REDIS_URL
               valueFrom:
                 configMapKeyRef:
                   name: nodus-config
                   key: redis-url
-                  optional: true
             - name: RUST_LOG
               value: info,nodus_feeds=info,sqlx=warn
             - name: DATABASE_URL

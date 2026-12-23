@@ -80,17 +80,20 @@ pub struct RetentionReport {
     pub jobs: u64,
     /// Soft-deleted `app_user` rows hard-deleted after 30 days.
     pub users: u64,
+    /// Expired `sync_authorization` states removed.
+    pub authorizations: u64,
     /// Statements executed, across all tables.
     pub batches: u32,
 }
 
 /// Upper bound on statements for one table within a single call.
 ///
-/// One call must be bounded work. Five tables at 25 statements is at most 125 statements
-/// per call, which keeps a tick's cost predictable even when the tables hold months of
-/// expired rows; splitting the budget per table means a telemetry backlog cannot starve
-/// the job cleanup, and the job cleanup cannot starve telemetry. Whatever is left is
-/// picked up by the next tick, so the backlog still drains.
+/// One call must be bounded work. Five drained tables at 25 statements each, plus one
+/// indexed delete for expired OAuth states, is at most 126 statements per call, which
+/// keeps a tick's cost predictable even when the tables hold months of expired rows;
+/// splitting the budget per table means a telemetry backlog cannot starve the job
+/// cleanup, and the job cleanup cannot starve telemetry. Whatever is left is picked up
+/// by the next tick, so the backlog still drains.
 const MAX_STATEMENTS_PER_TABLE: u32 = 25;
 
 /// One bounded pass over expired telemetry.
@@ -137,10 +140,10 @@ fn should_continue(deleted: u64, batch: i64) -> bool {
 /// and a count of remaining rows would need a second full scan to produce.
 ///
 /// The call is bounded twice over — `batch` rows per statement, and at most 100
-/// statements overall (25 per table) — so it can run alongside serving traffic, and it is
-/// safe to re-run at any time. `batch` must be positive for any progress to be made; zero
-/// is accepted and does nothing, which keeps a misconfigured schedule from erroring on
-/// every tick.
+/// statements overall (25 per table) plus the single indexed delete of expired OAuth
+/// states — so it can run alongside serving traffic, and it is safe to re-run at any
+/// time. `batch` must be positive for any progress to be made; zero is accepted and
+/// does nothing, which keeps a misconfigured schedule from erroring on every tick.
 ///
 /// # Errors
 ///
@@ -173,6 +176,12 @@ pub async fn retain_batch(
     )
     .await?;
     let jobs = drain(pool, DELETE_JOBS, None, batch, &mut statements).await?;
+    // Before `users`: `sync_authorization.user_id` cascades from `app_user`, and a
+    // cascaded row is invisible to this count. `sync_auth::prune` is one delete over an
+    // `expires_at` index on a table that only holds pending OAuth states, so it needs
+    // no batching of its own.
+    let authorizations = crate::sync_auth::prune(pool).await?;
+    statements += 1;
     let users = drain(pool, DELETE_USERS, None, batch, &mut statements).await?;
 
     Ok(RetentionReport {
@@ -181,6 +190,7 @@ pub async fn retain_batch(
         recommendations,
         jobs,
         users,
+        authorizations,
         batches: statements,
     })
 }
