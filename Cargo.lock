@@ -1351,6 +1351,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

@@ -70,6 +70,19 @@ pub async fn upsert(
         .await
 }
 
+/// Look a non-deleted user up by row id.
+///
+/// # Errors
+///
+/// Propagates [`sqlx::Error`].
+pub async fn find_by_id(pool: &PgPool, user_id: Uuid) -> Result<Option<AppUser>, sqlx::Error> {
+    let sql = format!("SELECT {USER_COLUMNS} FROM app_user WHERE id = $1 AND deleted_at IS NULL");
+    sqlx::query_as::<_, AppUser>(&sql)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
 /// Look a user up by the fingerprint of the bearer token presented on a request.
 ///
 /// This is the hot path of every authenticated call, so it is a single indexed

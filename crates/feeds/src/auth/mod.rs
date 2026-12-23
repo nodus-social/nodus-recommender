@@ -90,26 +90,42 @@ async fn verify_at_instance(
     state: &AppState,
     credentials: &Credentials,
 ) -> Result<Identity, ApiError> {
-    if !headers::is_plausible_host(&credentials.instance_host) {
+    let host = credentials.instance_host.as_str();
+    if !headers::is_plausible_host(host) {
         return Err(ApiError::bad_request(
             "invalid_instance_header",
             "X-Instance-Host must be a bare host name such as mastodon.social",
         ));
     }
-    let url = format!(
-        "https://{}/api/v1/accounts/verify_credentials",
-        credentials.instance_host
-    );
-    let response = state
-        .http
+    verify_token_at(
+        &state.http,
+        &format!("https://{host}"),
+        host,
+        credentials.token.expose(),
+    )
+    .await
+}
+
+/// Ask an instance who `token` belongs to.
+///
+/// `instance_base` is the instance's root URL (`https://host` in production); tests
+/// pass a mock server's URL so the verification path runs without TLS.
+pub(crate) async fn verify_token_at(
+    http: &reqwest::Client,
+    instance_base: &str,
+    host: &str,
+    token: &str,
+) -> Result<Identity, ApiError> {
+    let url = format!("{instance_base}/api/v1/accounts/verify_credentials");
+    let response = http
         .get(&url)
-        .bearer_auth(credentials.token.expose())
+        .bearer_auth(token)
         .header(header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|error| {
             tracing::warn!(
-                host = %credentials.instance_host,
+                host = %host,
                 error = %error,
                 "instance unreachable while verifying a token"
             );
@@ -120,7 +136,7 @@ async fn verify_at_instance(
         200 => {
             let body: VerifyResponse = response.json().await.map_err(|error| {
                 tracing::warn!(
-                    host = %credentials.instance_host,
+                    host = %host,
                     error = %error,
                     "instance returned an unreadable verify_credentials body"
                 );
@@ -128,14 +144,14 @@ async fn verify_at_instance(
             })?;
             let instance_account_id = opaque_id(&body.id).ok_or_else(|| {
                 tracing::warn!(
-                    host = %credentials.instance_host,
+                    host = %host,
                     id = %body.id,
                     "instance returned an unusable account id"
                 );
                 ApiError::unavailable("instance_unreachable", 30)
             })?;
             Ok(Identity {
-                instance_host: credentials.instance_host.trim().to_ascii_lowercase(),
+                instance_host: host.trim().to_ascii_lowercase(),
                 instance_account_id,
                 acct: body.acct,
             })
@@ -155,7 +171,7 @@ async fn verify_at_instance(
         }
         status => {
             tracing::warn!(
-                host = %credentials.instance_host,
+                host = %host,
                 status,
                 "instance failed while verifying a token"
             );

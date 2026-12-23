@@ -104,8 +104,10 @@ impl Config {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let public_base_url =
-            optional("PUBLIC_BASE_URL").unwrap_or_else(|| format!("http://{listen_addr}"));
+        let public_base_url = optional("PUBLIC_BASE_URL")
+            .unwrap_or_else(|| format!("http://{listen_addr}"))
+            .trim_end_matches('/')
+            .to_owned();
         let sync_enabled = parse_bool(&optional, "SYNC_ENABLED", false)?;
         let max_connections = parse_first(
             &optional,
@@ -272,6 +274,16 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn public_base_url_trailing_slashes_are_trimmed() {
+        let config = from_pairs(&[
+            ("DATABASE_URL", "postgres://unused"),
+            ("PUBLIC_BASE_URL", "https://nodus.example///"),
+        ])
+        .expect("config parses");
+        assert_eq!(config.public_base_url, "https://nodus.example");
     }
 
     #[test]

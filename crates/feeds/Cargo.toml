@@ -29,3 +29,6 @@ tower-http = { workspace = true }
 reqwest = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+wiremock = "0.6"
