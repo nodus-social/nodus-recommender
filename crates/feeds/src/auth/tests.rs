@@ -1,6 +1,6 @@
 //! Tests for credential parsing and host validation.
 
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -217,6 +217,71 @@ async fn cached_identity_for_matching_instance_host_authenticates(pool: sqlx::Pg
     assert_eq!(authenticated.user.instance_host, instance_host);
     assert_eq!(authenticated.user.instance_account_id, "109_384");
     assert_eq!(authenticated.user.acct, "victim");
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn a_soft_deleted_account_is_rejected_without_refreshing_its_row(pool: sqlx::PgPool) {
+    let state = AppState::new(
+        pool.clone(),
+        test_config(),
+        Arc::new(nodus_cache::InMemoryCache::new()),
+    );
+    let token = "deleted-account-token";
+    let instance_host = "deleted.invalid";
+    nodus_store::users::ensure_instance(&pool, instance_host)
+        .await
+        .expect("instance");
+    let user = nodus_store::users::upsert(&pool, instance_host, "7", "gone")
+        .await
+        .expect("user");
+    nodus_store::users::delete_account(&pool, user.id)
+        .await
+        .expect("delete account");
+    let last_seen_before: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT last_seen_at FROM app_user WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read last_seen_at");
+
+    let key = nodus_store::crypto::verification_fingerprint(instance_host, token);
+    state
+        .identities
+        .insert(
+            key,
+            Identity {
+                instance_host: instance_host.to_owned(),
+                instance_account_id: "7".to_owned(),
+                acct: "gone".to_owned(),
+            },
+        )
+        .await;
+
+    let creds = Credentials::from_headers(&headers(&[
+        ("authorization", &format!("Bearer {token}")),
+        ("x-instance-host", instance_host),
+    ]))
+    .expect("valid headers");
+    let error = authenticate(&state, creds)
+        .await
+        .expect_err("a soft-deleted account must be rejected during the grace period");
+    assert_eq!(error.status(), StatusCode::GONE);
+    assert_eq!(error.code(), "account_deleted");
+
+    let (deleted_at, last_seen_after): (Option<time::OffsetDateTime>, time::OffsetDateTime) =
+        sqlx::query_as("SELECT deleted_at, last_seen_at FROM app_user WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read app_user");
+    assert!(
+        deleted_at.is_some(),
+        "rejected auth must leave the row soft-deleted for the retention sweep"
+    );
+    assert_eq!(
+        last_seen_after, last_seen_before,
+        "rejected auth must not refresh the deleted row"
+    );
 }
 
 #[test]

@@ -30,28 +30,91 @@ fn test_config() -> Config {
     }
 }
 
-async fn seed_derived_rows(pool: &PgPool, user_id: Uuid, peer_id: Uuid, host: &str) {
+async fn seed_accounts(pool: &PgPool, host: &str, remote_id: i64, acct: &str) -> (i64, i64) {
     accounts::upsert_many(
         pool,
-        &[NewAccount {
-            instance_host: host.to_owned(),
-            remote_id: "500".to_owned(),
-            acct: "candidate".to_owned(),
-            display_name: None,
-            followers_count: 10,
-            bot: false,
-            locked: false,
-            discoverable: None,
-            indexable: None,
-            noindex: None,
-        }],
+        &[
+            NewAccount {
+                instance_host: host.to_owned(),
+                remote_id: remote_id.to_string(),
+                acct: acct.to_owned(),
+                display_name: None,
+                followers_count: 10,
+                bot: false,
+                locked: false,
+                discoverable: None,
+                indexable: None,
+                noindex: None,
+            },
+            NewAccount {
+                instance_host: host.to_owned(),
+                remote_id: "500".to_owned(),
+                acct: "candidate".to_owned(),
+                display_name: None,
+                followers_count: 10,
+                bot: false,
+                locked: false,
+                discoverable: None,
+                indexable: None,
+                noindex: None,
+            },
+        ],
     )
     .await
-    .expect("seed candidate account");
+    .expect("seed own and candidate accounts");
+    let own_account_id = accounts::find_id(pool, host, &remote_id.to_string())
+        .await
+        .expect("find own account")
+        .expect("own account exists");
     let candidate_id = accounts::find_id(pool, host, "500")
         .await
         .expect("find candidate")
         .expect("candidate exists");
+    (own_account_id, candidate_id)
+}
+
+async fn seed_graph_edges(pool: &PgPool, own_account_id: i64, candidate_id: i64) {
+    sqlx::query(
+        "INSERT INTO follow_edge (follower_id, followee_id, source) \
+         VALUES ($1, $2, 'server_sync')",
+    )
+    .bind(own_account_id)
+    .bind(candidate_id)
+    .execute(pool)
+    .await
+    .expect("seed follow_edge");
+
+    sqlx::query(
+        "INSERT INTO engagement_edge (actor_id, target_id, kind, count) \
+         VALUES ($1, $2, 'favourite', 2)",
+    )
+    .bind(own_account_id)
+    .bind(candidate_id)
+    .execute(pool)
+    .await
+    .expect("seed engagement_edge");
+
+    sqlx::query(
+        "INSERT INTO profile_edge (account_id, kind, target_account_id, source) \
+         VALUES ($1, 'follow', $2, 'server_sync')",
+    )
+    .bind(own_account_id)
+    .bind(candidate_id)
+    .execute(pool)
+    .await
+    .expect("seed profile_edge");
+}
+
+async fn seed_derived_rows(
+    pool: &PgPool,
+    user_id: Uuid,
+    peer_id: Uuid,
+    host: &str,
+    remote_id: i64,
+    acct: &str,
+) {
+    let (own_account_id, candidate_id) = seed_accounts(pool, host, remote_id, acct).await;
+    seed_graph_edges(pool, own_account_id, candidate_id).await;
 
     sqlx::query(
         "INSERT INTO account_affinity (user_id, account_id, affinity, support) \
@@ -140,7 +203,7 @@ async fn seed_user_with_derived_state(
         .await
         .expect("opt in");
 
-    seed_derived_rows(pool, user.id, peer.id, host).await;
+    seed_derived_rows(pool, user.id, peer.id, host, remote_id, acct).await;
 
     let state = AppState::new(
         pool.clone(),
@@ -211,6 +274,51 @@ async fn assert_user_derived_data_purged(
             .await
             .expect("count interaction_event");
     assert_eq!(events, 0);
+
+    let recommendations: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM recommendation_item WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .expect("count recommendation_item");
+    assert_eq!(recommendations, 0);
+
+    let user_account: i64 = sqlx::query_scalar(
+        "SELECT account.id FROM app_user \
+         JOIN account ON account.instance_host = app_user.instance_host \
+             AND account.remote_id = app_user.instance_account_id \
+         WHERE app_user.id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("resolve user account");
+
+    let follow_edges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM follow_edge WHERE follower_id = $1 AND source = 'server_sync'",
+    )
+    .bind(user_account)
+    .fetch_one(pool)
+    .await
+    .expect("count follow_edge");
+    assert_eq!(follow_edges, 0);
+
+    let engagement_edges: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM engagement_edge WHERE actor_id = $1")
+            .bind(user_account)
+            .fetch_one(pool)
+            .await
+            .expect("count engagement_edge");
+    assert_eq!(engagement_edges, 0);
+
+    let profile_edges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profile_edge WHERE account_id = $1 AND source = 'server_sync'",
+    )
+    .bind(user_account)
+    .fetch_one(pool)
+    .await
+    .expect("count profile_edge");
+    assert_eq!(profile_edges, 0);
 
     let pending_jobs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM job \

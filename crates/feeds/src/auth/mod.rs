@@ -44,6 +44,8 @@ pub struct Authenticated {
 /// # Errors
 ///
 /// [`ApiError::Unauthorized`] when the instance rejects the token,
+/// [`ApiError::Gone`] with `account_deleted` when the identity belongs to a
+/// soft-deleted account still inside its grace period,
 /// [`ApiError::Unavailable`] when the instance cannot be reached or is rate limiting
 /// us, and [`ApiError::Internal`] for database failures.
 pub async fn authenticate(
@@ -68,13 +70,23 @@ pub async fn authenticate(
         }
     };
     nodus_store::users::ensure_instance(&state.pool, &credentials.instance_host).await?;
-    let user = nodus_store::users::upsert(
+    let user = match nodus_store::users::upsert(
         &state.pool,
         &credentials.instance_host,
         &identity.instance_account_id,
         &identity.acct,
     )
-    .await?;
+    .await
+    {
+        Ok(user) => user,
+        Err(sqlx::Error::RowNotFound) => {
+            return Err(ApiError::Gone {
+                code: "account_deleted",
+                message: "this account was deleted and is no longer served".to_owned(),
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
     Ok(Authenticated { user, credentials })
 }
 
