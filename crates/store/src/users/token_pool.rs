@@ -19,6 +19,8 @@ pub struct PooledToken {
     pub token_scopes: Vec<String>,
     /// The owner's account id on that instance.
     pub instance_account_id: String,
+    /// SHA-256 of the token; the caller excludes a rejected token by this value.
+    pub token_fingerprint: [u8; 32],
 }
 
 /// Claim the token for `instance_host` that should make the next request.
@@ -74,7 +76,7 @@ pub async fn pick_token(
                 ) AS candidate \
           WHERE picked.id = candidate.id \
           RETURNING picked.id AS user_id, picked.access_token_enc, picked.token_scopes, \
-                    picked.instance_account_id",
+                    picked.instance_account_id, picked.token_fingerprint",
     )
     .bind(instance_host)
     .bind(excluded.as_slice())

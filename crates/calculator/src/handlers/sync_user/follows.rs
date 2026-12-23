@@ -15,27 +15,11 @@ use nodus_store::accounts;
 use nodus_store::models::NewAccount;
 use tracing::warn;
 
-use super::accounts::{Subject, Token, optional_text};
+use super::accounts::{Subject, optional_text};
 use super::{JobError, SyncUser, database};
+use crate::handlers::token_pool::Token;
+pub(super) use crate::handlers::token_pool::{AttemptError, Retired};
 use crate::handlers::{migration_refused, preference_refused, unsupported_capability};
-
-/// Why a token was retired from this run, and how long the host asked us to wait.
-#[derive(Debug)]
-pub(super) enum Retired {
-    /// A 401: the token is dead and must be cleared.
-    Revoked,
-    /// A 429: the token is fine, the host is not, for `Retry-After` seconds.
-    RateLimited(Duration),
-}
-
-/// A token-level failure, separated from a job-level one.
-#[derive(Debug)]
-pub(super) enum AttemptError {
-    /// Drop this token and pick the next one.
-    Retired(Retired),
-    /// Stop the job; every token would hit the same thing.
-    Fatal(JobError),
-}
 
 impl SyncUser {
     /// One walk of the subject's graph with one token.

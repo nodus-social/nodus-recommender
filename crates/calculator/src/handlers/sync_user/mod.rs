@@ -42,9 +42,10 @@ use nodus_store::accounts as store_accounts;
 use nodus_store::models::Job;
 use nodus_store::{instances, jobs, users};
 use sqlx::PgPool;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
+use super::token_pool::{AttemptError, Retired, TokenPool};
 use super::{Handler, JobError};
 
 mod accounts;
@@ -54,7 +55,7 @@ mod follows;
 pub use config::SyncConfig;
 
 use accounts::Subject;
-use follows::{AttemptError, Retired, exhausted};
+use follows::exhausted;
 
 /// The P0 handler.
 #[derive(Debug)]
@@ -101,8 +102,12 @@ impl SyncUser {
                 subject.instance_host
             )));
         }
+        let mut pool_tokens = TokenPool::new(
+            &self.pool,
+            self.config.sealer.as_ref(),
+            &subject.instance_host,
+        );
         let mut stored = Some(sealed);
-        let mut excluded: Vec<[u8; 32]> = Vec::new();
         let mut revoked_subject = false;
         let mut rate_limited: Option<Duration> = None;
 
@@ -110,17 +115,14 @@ impl SyncUser {
             let (token, is_own) = if let Some(sealed) = stored.take() {
                 (self.open_own(subject.id, &sealed)?, true)
             } else {
-                let Some(pooled) = users::pick_token(&self.pool, &subject.instance_host, &excluded)
-                    .await
-                    .map_err(|e| database(&e))?
-                else {
+                let Some(token) = pool_tokens.next().await.map_err(|e| database(&e))? else {
                     return Err(exhausted(
                         &subject.instance_host,
                         revoked_subject,
                         rate_limited,
                     ));
                 };
-                (self.open_pooled(&pooled)?, false)
+                (token, false)
             };
 
             match self.crawl(&token, &subject, is_own).await {
@@ -168,18 +170,10 @@ impl SyncUser {
                     // the next job: it stops the queue from retrying what a person
                     // must fix, and the encrypted copy does not outlive the
                     // permission it was granted for.
-                    warn!(
-                        user = %subject.id,
-                        token_owner = %token.owner,
-                        "clearing a revoked token"
-                    );
-                    if let Err(error) = users::clear_sync_token(&self.pool, token.owner).await {
-                        warn!(%error, "could not clear the revoked token");
-                    }
                     if is_own {
                         revoked_subject = true;
                     }
-                    excluded.push(token.fingerprint);
+                    pool_tokens.revoke(&token).await;
                 }
                 Err(AttemptError::Retired(Retired::RateLimited(delay))) => {
                     // The instance's own answer becomes state every replica reads;
@@ -187,7 +181,7 @@ impl SyncUser {
                     crate::handlers::budget::hold(&*self.budget, &subject.instance_host, delay)
                         .await;
                     rate_limited = Some(rate_limited.map_or(delay, |current| current.min(delay)));
-                    excluded.push(token.fingerprint);
+                    pool_tokens.exclude(&token);
                 }
             }
         }

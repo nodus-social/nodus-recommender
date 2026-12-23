@@ -33,6 +33,7 @@ mod refresh_profile;
 mod refresh_public;
 mod retain;
 mod sync_user;
+mod token_pool;
 
 pub use recompute_follow_through::RecomputeFollowThrough;
 pub use recompute_similarity::RecomputeSimilarity;

@@ -13,13 +13,15 @@ use std::time::Duration;
 
 use nodus_cache::Budget;
 use nodus_client_core::InstanceApi;
-use nodus_client_core::model::{PageParams, StreamKind};
+use nodus_client_core::model::{PageParams, Status, StreamKind};
+use nodus_mastodon::HttpInstance;
 use nodus_store::models::{Job, NewAccount};
-use nodus_store::{accounts, instances, statuses, users};
+use nodus_store::{accounts, instances, statuses};
 use sqlx::PgPool;
 
 use super::budget;
 use super::refresh_account::{RefreshConfig, fetch};
+use super::token_pool::TokenPool;
 use super::{Handler, JobError};
 
 /// How many federated pages one tick reads. Three is enough to cover a missed tick on
@@ -45,6 +47,76 @@ impl RefreshPublic {
             budget,
         }
     }
+
+    /// Reads the federated pages, rotating past a pooled token the instance revoked.
+    async fn fetch_statuses(&self, host: &str) -> Result<Vec<Status>, JobError> {
+        let mut tokens = TokenPool::new(&self.pool, self.config.sealer.as_ref(), host);
+        let mut revoked = false;
+        loop {
+            let Some(token) = tokens.next().await.map_err(|error| database(&error))? else {
+                return Err(JobError::retry(
+                    Duration::from_secs(300),
+                    if revoked {
+                        format!("every token for `{host}` was revoked; the public page waits")
+                    } else {
+                        format!("no token is available for `{host}`; the public page waits")
+                    },
+                ));
+            };
+            let (api, bucket) = fetch::transport_with_bucket(host, &token, &self.config)?;
+            match self.read_pages(host, &api, &bucket).await {
+                Ok(statuses) => return Ok(statuses),
+                Err(PageError::Revoked) => {
+                    tokens.revoke(&token).await;
+                    revoked = true;
+                }
+                Err(PageError::Fatal(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Reads at most [`PAGES`] federated pages, pacing each request through the budget.
+    async fn read_pages(
+        &self,
+        host: &str,
+        api: &HttpInstance,
+        bucket: &str,
+    ) -> Result<Vec<Status>, PageError> {
+        let mut statuses = Vec::new();
+        let mut params = PageParams::first(self.config.page_size);
+        for page_idx in 0..PAGES {
+            if page_idx > 0 {
+                tokio::time::sleep(self.config.request_interval).await;
+            }
+            budget::acquire(&*self.budget, host, bucket)
+                .await
+                .map_err(PageError::Fatal)?;
+            let page = match api.timeline(StreamKind::Federated, params).await {
+                Ok(page) => page,
+                Err(error) => {
+                    budget::hold_if_rate_limited(&*self.budget, host, &error).await;
+                    return Err(match error {
+                        nodus_client_core::Error::Unauthorized => PageError::Revoked,
+                        other => PageError::Fatal(classify(other)),
+                    });
+                }
+            };
+            let next = page.next_max_id.clone();
+            statuses.extend(page.items);
+            let Some(next) = next else {
+                break;
+            };
+            params = PageParams::after(next, self.config.page_size);
+        }
+        Ok(statuses)
+    }
+}
+
+/// Why a public-timeline read stopped: the token was revoked or the job failed.
+#[derive(Debug)]
+enum PageError {
+    Revoked,
+    Fatal(JobError),
 }
 
 impl Handler for RefreshPublic {
@@ -68,38 +140,7 @@ impl Handler for RefreshPublic {
                     "instance `{host}` is blocked; refresh_public will not crawl it"
                 )));
             }
-            let Some(pooled) = users::pick_token(&self.pool, host, &[])
-                .await
-                .map_err(|error| database(&error))?
-            else {
-                return Err(JobError::retry(
-                    Duration::from_secs(300),
-                    format!("no token is available for `{host}`; the public page waits"),
-                ));
-            };
-            let (api, bucket) =
-                fetch::transport_with_bucket(host, &pooled.access_token_enc, &self.config)?;
-            let mut statuses = Vec::new();
-            let mut params = PageParams::first(self.config.page_size);
-            for page_idx in 0..PAGES {
-                if page_idx > 0 {
-                    tokio::time::sleep(self.config.request_interval).await;
-                }
-                budget::acquire(&*self.budget, host, &bucket).await?;
-                let page = match api.timeline(StreamKind::Federated, params).await {
-                    Ok(page) => page,
-                    Err(error) => {
-                        budget::hold_if_rate_limited(&*self.budget, host, &error).await;
-                        return Err(classify(error));
-                    }
-                };
-                let next = page.next_max_id.clone();
-                statuses.extend(page.items);
-                let Some(next) = next else {
-                    break;
-                };
-                params = PageParams::after(next, self.config.page_size);
-            }
+            let statuses = self.fetch_statuses(host).await?;
 
             let mut authors = Vec::new();
             let mut seen = HashSet::new();

@@ -36,7 +36,10 @@ use sqlx::PgPool;
 
 use super::{Handler, JobError, budget};
 
+mod error;
 pub(crate) mod fetch;
+mod status;
+mod transport;
 
 #[cfg(test)]
 mod tests;

@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use nodus_cache::{Budget, InMemoryBudget};
 use nodus_client_core::Error as InstanceError;
-use nodus_store::crypto::fingerprint as token_fingerprint;
 use tracing::warn;
 
 use super::JobError;
@@ -28,15 +27,6 @@ pub(super) fn fingerprint_bucket(fingerprint: &[u8; 32]) -> String {
         write!(hex, "{byte:02x}").ok();
     }
     hex
-}
-
-/// Derives the budget bucket name from a decrypted token, or [`PUBLIC_BUCKET`]
-/// when making unauthenticated requests.
-pub(super) fn secret_bucket(secret: &str) -> String {
-    if secret.is_empty() {
-        return PUBLIC_BUCKET.to_owned();
-    }
-    fingerprint_bucket(&token_fingerprint(secret))
 }
 
 /// Scales the configured per-host RPS cap by `SYNC_BUDGET_FRACTION`.
