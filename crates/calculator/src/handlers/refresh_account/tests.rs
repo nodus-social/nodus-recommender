@@ -33,6 +33,7 @@ fn author() -> Account {
         moved_to: None,
         also_known_as: Vec::new(),
         fields: Vec::new(),
+        emojis: Vec::new(),
     }
 }
 
@@ -61,6 +62,7 @@ fn status(id: &str, visibility: Visibility) -> Status {
         reblogged: false,
         bookmarked: false,
         reblog: None,
+        quote: None,
         in_reply_to_id: None,
         language: None,
         emojis: Vec::new(),
