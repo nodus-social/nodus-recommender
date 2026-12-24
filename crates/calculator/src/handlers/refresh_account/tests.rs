@@ -34,6 +34,7 @@ fn author() -> Account {
         also_known_as: Vec::new(),
         fields: Vec::new(),
         emojis: Vec::new(),
+        roles: Vec::new(),
     }
 }
 
@@ -66,6 +67,8 @@ fn status(id: &str, visibility: Visibility) -> Status {
         in_reply_to_id: None,
         language: None,
         emojis: Vec::new(),
+        card: None,
+        reactions: Vec::new(),
     }
 }
 
