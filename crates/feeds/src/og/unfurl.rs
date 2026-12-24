@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// The longest description a preview carries.
 ///
@@ -21,6 +21,13 @@ const DESCRIPTION_LIMIT: usize = 240;
 /// Four is the point where a post stops being summarised and starts being republished,
 /// and it matches what an instance lets a single post attach.
 pub const MAX_IMAGES: usize = 4;
+
+/// Most boost wrappers [`reduce`] unwraps before using the last one it reached.
+///
+/// A boost wraps one original status, and instances do not nest boosts. The cap is
+/// only here so a malformed chain cannot turn into an unbounded walk; eight is far
+/// beyond any real status.
+const MAX_REBLOG_DEPTH: usize = 8;
 
 /// One status, ready to be rendered as a page and cached.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -117,18 +124,41 @@ pub async fn fetch(
     reduce(&wire, host, status_id)
 }
 
+/// Find the public status a boost points at.
+///
+/// A boost's wrapper carries its own visibility but not the post: `content` and
+/// `media_attachments` live on the nested `reblog`. Every link in the chain must be
+/// public, so a wrapper cannot launder a followers-only original. The depth cap
+/// keeps a malformed chain from walking forever; reaching it falls back to the
+/// last readable wrapper instead of looping.
+fn unwrap_reblog(wire: &Wire) -> Result<&Wire, UnfurlError> {
+    let mut current = wire;
+    let mut depth = 0usize;
+    loop {
+        // An unauthenticated GET should only ever return public or unlisted posts,
+        // but the value is checked rather than trusted: a misconfigured instance
+        // must not be able to make this page publish a followers-only post.
+        if !matches!(current.visibility.as_str(), "public" | "unlisted") {
+            return Err(UnfurlError::NotFound);
+        }
+        let Some(reblog) = current.reblog.as_deref() else {
+            return Ok(current);
+        };
+        if depth >= MAX_REBLOG_DEPTH {
+            return Ok(current);
+        }
+        depth += 1;
+        current = reblog;
+    }
+}
+
 /// Narrow a parsed status into an [`Unfurl`].
 ///
 /// Separated from the request so the decisions below are testable without a server.
 fn reduce(wire: &Wire, host: &str, status_id: &str) -> Result<Unfurl, UnfurlError> {
-    // An unauthenticated GET should only ever return public or unlisted posts, but
-    // the value is checked rather than trusted: a misconfigured instance must not be
-    // able to make this page publish a followers-only post.
-    if !matches!(wire.visibility.as_str(), "public" | "unlisted") {
-        return Err(UnfurlError::NotFound);
-    }
+    let status = unwrap_reblog(wire)?;
 
-    let account = &wire.account;
+    let account = &status.account;
     let display = account.display_name.trim();
     let title = if display.is_empty() {
         account.acct.clone()
@@ -136,13 +166,13 @@ fn reduce(wire: &Wire, host: &str, status_id: &str) -> Result<Unfurl, UnfurlErro
         format!("{display} (@{})", account.acct)
     };
 
-    let canonical = wire
+    let canonical = status
         .url
         .clone()
         .filter(|url| url.starts_with("https://"))
         .unwrap_or_else(|| format!("https://{host}/@{}/{status_id}", account.acct));
 
-    let mut images: Vec<String> = wire
+    let mut images: Vec<String> = status
         .media_attachments
         .iter()
         .map(|media| media.preview_url.as_str())
@@ -161,11 +191,11 @@ fn reduce(wire: &Wire, host: &str, status_id: &str) -> Result<Unfurl, UnfurlErro
 
     Ok(Unfurl {
         title,
-        description: plain_text(&wire.content, DESCRIPTION_LIMIT),
+        description: plain_text(&status.content, DESCRIPTION_LIMIT),
         images,
         canonical,
         author_acct: account.acct.clone(),
-        published_at: wire.created_at.clone(),
+        published_at: status.created_at.clone(),
     })
 }
 
@@ -272,6 +302,23 @@ struct Wire {
     account: WireAccount,
     #[serde(default)]
     media_attachments: Vec<WireMedia>,
+    /// The boosted status when this payload is a boost wrapper.
+    ///
+    /// Parsed leniently: a malformed nested status falls back to the wrapper
+    /// instead of failing the whole unfurl.
+    #[serde(default, deserialize_with = "deserialize_reblog")]
+    reblog: Option<Box<Wire>>,
+}
+
+/// Deserialize `reblog`, treating an unreadable nested status as absent.
+fn deserialize_reblog<'de, D>(deserializer: D) -> Result<Option<Box<Wire>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|value| serde_json::from_value::<Wire>(value).ok())
+        .map(Box::new))
 }
 
 #[derive(Debug, Deserialize)]
@@ -289,106 +336,4 @@ struct WireMedia {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn wire(visibility: &str, content: &str) -> Wire {
-        Wire {
-            content: content.to_owned(),
-            created_at: "2026-11-07T00:00:00.000Z".to_owned(),
-            visibility: visibility.to_owned(),
-            url: Some("https://mastodon.social/@ada/1".to_owned()),
-            account: WireAccount {
-                acct: "ada@mastodon.social".to_owned(),
-                display_name: "Ada".to_owned(),
-                avatar_static: "https://files.example/ada.png".to_owned(),
-            },
-            media_attachments: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_followers_only_post_is_never_previewed() {
-        let result = reduce(&wire("private", "<p>secret</p>"), "mastodon.social", "1");
-        assert_eq!(result, Err(UnfurlError::NotFound));
-    }
-
-    #[test]
-    fn markup_becomes_readable_text() {
-        assert_eq!(
-            plain_text("<p>one</p><p>two &amp; three</p>", 240),
-            "one two & three"
-        );
-        assert_eq!(plain_text("  spaced\n\tout  ", 240), "spaced out");
-    }
-
-    #[test]
-    fn truncation_respects_char_boundaries() {
-        let text = "é".repeat(10);
-        let cut = truncate(&text, 3);
-        assert_eq!(cut, "ééé…");
-        assert_eq!(truncate("abc", 3), "abc");
-    }
-
-    #[test]
-    fn a_missing_display_name_falls_back_to_the_acct() {
-        let mut post = wire("public", "<p>hi</p>");
-        post.account.display_name = "   ".to_owned();
-        let unfurl = reduce(&post, "mastodon.social", "1").expect("reduces");
-        assert_eq!(unfurl.title, "ada@mastodon.social");
-    }
-
-    #[test]
-    fn the_avatar_stands_in_when_a_post_has_no_media() {
-        let mut post = wire("public", "<p>hi</p>");
-        post.account.avatar_static = "http://insecure.example/ada.png".to_owned();
-        let unfurl = reduce(&post, "mastodon.social", "1").expect("reduces");
-        assert!(
-            unfurl.images.is_empty(),
-            "an http image would be blocked anyway"
-        );
-
-        post.account.avatar_static = "https://files.example/ada.png".to_owned();
-        let unfurl = reduce(&post, "mastodon.social", "1").expect("reduces");
-        assert_eq!(unfurl.images, vec!["https://files.example/ada.png"]);
-    }
-
-    #[test]
-    fn every_attachment_becomes_a_preview_image_up_to_the_cap() {
-        let mut post = wire("public", "<p>hi</p>");
-        post.media_attachments = (0..6)
-            .map(|index| WireMedia {
-                preview_url: format!("https://files.example/{index}.png"),
-            })
-            .collect();
-        let unfurl = reduce(&post, "mastodon.social", "1").expect("reduces");
-        assert_eq!(
-            unfurl.images.len(),
-            MAX_IMAGES,
-            "a preview summarises, it does not republish"
-        );
-        assert_eq!(unfurl.images[0], "https://files.example/0.png");
-    }
-
-    #[test]
-    fn media_replaces_the_avatar_rather_than_joining_it() {
-        let mut post = wire("public", "<p>hi</p>");
-        post.account.avatar_static = "https://files.example/ada.png".to_owned();
-        post.media_attachments = vec![WireMedia {
-            preview_url: "https://files.example/post.png".to_owned(),
-        }];
-        let unfurl = reduce(&post, "mastodon.social", "1").expect("reduces");
-        assert_eq!(unfurl.images, vec!["https://files.example/post.png"]);
-    }
-
-    #[test]
-    fn a_post_without_a_canonical_url_gets_one_built() {
-        let mut post = wire("public", "<p>hi</p>");
-        post.url = None;
-        let unfurl = reduce(&post, "mastodon.social", "42").expect("reduces");
-        assert_eq!(
-            unfurl.canonical,
-            "https://mastodon.social/@ada@mastodon.social/42"
-        );
-    }
-}
+mod tests;
