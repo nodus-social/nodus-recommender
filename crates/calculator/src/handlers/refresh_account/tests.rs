@@ -69,6 +69,7 @@ fn status(id: &str, visibility: Visibility) -> Status {
         emojis: Vec::new(),
         card: None,
         reactions: Vec::new(),
+        viewer_reaction: None,
     }
 }
 
