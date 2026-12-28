@@ -1,14 +1,11 @@
-# Builds the recommender image (Dockerfile, one image with two roles) and
-# publishes it to GHCR. Pull requests build the image but do not log in or
-# push; login and push are gated on `main` and `v*` tag refs, so a
-# workflow_dispatch from any other branch builds only. Pushes to main and v*
-# tags, and dispatched runs on those refs, publish.
+# Two-phase build of the recommender image (one image, two roles) and publish
+# to GHCR. Pull requests build the image without logging in or pushing.
 #
-# The build context is the superproject: the service depends on the SDK by
-# path (`../sdk/crates/...`), so the two checkouts below are laid out exactly
-# as the devcontainer mounts them, which is what the Dockerfile's COPY paths
-# expect. The Dockerfile is the source of truth for the build itself; the
-# operational notes live in docs/09-operations.md.
+# Phase one (`binaries`) compiles `nodus-feeds` and `nodus-calculator` inside
+# `rust:1.100.1-bookworm` using `Swatinem/rust-cache` so incremental pushes
+# reuse compiled dependencies and `target/`.
+#
+# Phase two (`image`) layers `Dockerfile.runtime` over the uploaded binaries.
 
 name: docker
 
@@ -21,39 +18,83 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  image:
-    name: recommender image
+  binaries:
+    name: recommender binaries
     runs-on: ubuntu-24.04
+    container: rust:1.100.1-bookworm
     timeout-minutes: 60
     steps:
-      # This repo lands at `recommender/` and the SDK at `sdk/` so that the
-      # workspace resolves `../sdk/crates/*` and the image is built from one
-      # commit of this repo against one commit of the SDK.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           path: recommender
           fetch-depth: 1
+          persist-credentials: false
 
-      # The SDK floats at `main`; the build resolves it inside the image
-      # layer (the Dockerfile omits `--locked`), matching the backend and web
-      # standalone images rather than pinning a lockfile revision here.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           repository: nodus-social/nodus-sdk
           ref: main
           path: sdk
           fetch-depth: 1
+          persist-credentials: false
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: pin active Rust toolchain
+        run: |
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain"
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: recommender
+          shared-key: recommender-release
+          cache-on-failure: true
+          key: >-
+            ${{ hashFiles('recommender/Cargo.lock',
+            'recommender/**/Cargo.toml', 'sdk/**/Cargo.toml') }}
+
+      - name: build recommender binaries
+        working-directory: recommender
+        run: |
+          cargo build --release -p nodus-feeds-server -p nodus-calculator-server
+          strip target/release/nodus-feeds target/release/nodus-calculator
+          mkdir -p ../dist
+          cp target/release/nodus-feeds target/release/nodus-calculator ../dist/
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: recommender-binaries
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    name: recommender image
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: recommender-binaries
+          path: binaries
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      - uses: docker/login-action@v4.8.0
         if: >-
           github.ref == 'refs/heads/main' ||
           startsWith(github.ref, 'refs/tags/v')
@@ -63,7 +104,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        uses: docker/metadata-action@v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -75,15 +116,16 @@ jobs:
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - uses: docker/build-push-action@v7.4.0
         with:
           context: .
-          file: recommender/Dockerfile
+          file: Dockerfile.runtime
           platforms: linux/amd64
           push: >-
             ${{ github.ref == 'refs/heads/main' ||
             startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=recommender
-          cache-to: type=gha,mode=max,scope=recommender
+          build-contexts: binaries=./binaries
+          cache-from: type=gha,scope=recommender-runtime
+          cache-to: type=gha,mode=max,scope=recommender-runtime

@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+
+# Thin runtime image layered on binaries compiled by the CI `binaries` job
+# (see `.github/workflows/docker.yml`). For local full builds use `Dockerfile`.
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin nodus
+
+COPY --chmod=0755 --from=binaries /nodus-feeds /usr/local/bin/nodus-feeds
+COPY --chmod=0755 --from=binaries /nodus-calculator /usr/local/bin/nodus-calculator
+
+USER nodus
+ENV RUST_LOG=info,sqlx=warn \
+    BINARY=nodus-feeds
+
+EXPOSE 3000
+
+ENTRYPOINT ["/bin/sh", "-c", "exec /usr/local/bin/$BINARY"]
