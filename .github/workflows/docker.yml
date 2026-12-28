@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-24.04
     container: rust:1.100.1-bookworm
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -49,6 +51,7 @@ jobs:
           toolchain="$(rustup show active-toolchain | awk '{print $1}')"
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain"
+          rustup component add rustfmt clippy
 
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -58,6 +61,12 @@ jobs:
           key: >-
             ${{ hashFiles('recommender/Cargo.lock',
             'recommender/**/Cargo.toml', 'sdk/**/Cargo.toml') }}
+
+      - name: format and clippy checks
+        working-directory: recommender
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
 
       - name: build recommender binaries
         working-directory: recommender

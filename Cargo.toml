@@ -66,8 +66,9 @@ time = { version = "0.3", features = ["serde", "macros", "formatting"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [workspace.lints.rust]
+warnings = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
-missing_debug_implementations = "warn"
+missing_debug_implementations = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
